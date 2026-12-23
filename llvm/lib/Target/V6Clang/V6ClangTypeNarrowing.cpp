@@ -24,6 +24,7 @@
 //===----------------------------------------------------------------------===//
 
 #include "V6Clang.h"
+#include "llvm/Analysis/ScalarEvolution.h"
 #include "llvm/IR/Function.h"
 #include "llvm/IR/Instructions.h"
 #include "llvm/IR/IRBuilder.h"
@@ -54,6 +55,11 @@ public:
 
   bool runOnFunction(Function &F) override;
 
+  void getAnalysisUsage(AnalysisUsage &AU) const override {
+    AU.addRequired<ScalarEvolutionWrapperPass>();
+    AU.setPreservesCFG();
+  }
+
 private:
   /// Try to narrow a zext i8 -> i16 that feeds only operations valid at i8.
   bool tryNarrowZext(ZExtInst *ZExt);
@@ -75,7 +81,7 @@ private:
   /// Try to narrow an i16 loop induction PHI to i8 when its range provably
   /// fits in 8 bits (constant start in [0,255], step ±1, exit on equality
   /// with a constant that fits in i8, including via inttoptr+icmp-null).
-  bool tryNarrowLoopIV(PHINode *PN);
+  bool tryNarrowLoopIV(PHINode *PN, bool BoundedStore);
 };
 
 } // end anonymous namespace
@@ -263,6 +269,53 @@ bool V6ClangTypeNarrowing::tryNarrowAndConst(BinaryOperator *And) {
   return true;
 }
 
+// LSR sometimes widens a wrapping byte recurrence to a word and masks
+// both the loop input and its result. Only the low byte crosses the latch.
+static bool narrowMaskedRecurrence(PHINode *PN) {
+  if (PN->getNumIncomingValues() != 2 || !PN->hasOneUse())
+    return false;
+  unsigned Start = isa<ConstantInt>(PN->getIncomingValue(0)) ? 0 : 1;
+  auto *Init = dyn_cast<ConstantInt>(PN->getIncomingValue(Start));
+  auto *Update = dyn_cast<BinaryOperator>(PN->getIncomingValue(1 - Start));
+  ConstantInt *Scale, *Bias;
+  if (!Init || !Update || !Update->hasNUses(2) ||
+      !match(Update, m_Add(m_Mul(m_And(m_Specific(PN), m_SpecificInt(255)),
+                                m_ConstantInt(Scale)), m_ConstantInt(Bias))))
+    return false;
+  auto *Mul = cast<BinaryOperator>(Update->getOperand(0));
+  auto *Mask = cast<BinaryOperator>(Mul->getOperand(0));
+  if (!Mul->hasOneUse() || !Mask->hasOneUse())
+    return false;
+  auto U = Update->user_begin();
+  if (*U == PN)
+    ++U;
+  auto *Result = dyn_cast<BinaryOperator>(*U);
+  if (!Result || !match(Result, m_And(m_Specific(Update), m_SpecificInt(255))))
+    return false;
+
+  IRBuilder<> B(Update);
+  auto *Byte = PHINode::Create(B.getInt8Ty(), 2, "byte.iv", PN);
+  Byte->addIncoming(B.CreateTrunc(Init, B.getInt8Ty()), PN->getIncomingBlock(Start));
+  Value *Next = B.CreateAdd(B.CreateMul(Byte, B.CreateTrunc(Scale, B.getInt8Ty())),
+                            B.CreateTrunc(Bias, B.getInt8Ty()));
+  Byte->addIncoming(Next, PN->getIncomingBlock(1 - Start));
+  for (User *Use : make_early_inc_range(Result->users())) {
+    auto *Cmp = dyn_cast<ICmpInst>(Use);
+    if (Cmp && Cmp->isEquality() && match(Cmp->getOperand(1), m_Zero())) {
+      Cmp->setOperand(0, Next);
+      Cmp->setOperand(1, B.getInt8(0));
+    }
+  }
+  Result->replaceAllUsesWith(B.CreateZExt(Next, PN->getType()));
+  Result->eraseFromParent();
+  PN->removeIncomingValue(1 - Start, false);
+  Update->eraseFromParent();
+  Mul->eraseFromParent();
+  Mask->eraseFromParent();
+  PN->eraseFromParent();
+  return true;
+}
+
 bool V6ClangTypeNarrowing::runOnFunction(Function &F) {
   if (DisableTypeNarrowing)
     return false;
@@ -287,8 +340,25 @@ bool V6ClangTypeNarrowing::runOnFunction(Function &F) {
     for (PHINode &PN : BB.phis())
       if (PN.getType()->isIntegerTy(16))
         I16Phis.push_back(&PN);
+  // A secondary stride need not control the loop. Bound the stored values
+  // before changing any recurrence; the unused final increment may wrap.
+  auto &SE = getAnalysis<ScalarEvolutionWrapperPass>().getSE();
+  SmallPtrSet<PHINode *, 4> NarrowStores;
+  for (PHINode *PN : I16Phis) {
+    if (PN->getNumIncomingValues() != 2 ||
+        !llvm::any_of(PN->users(), [](User *U) { return isa<StoreInst>(U); }))
+      continue;
+    unsigned Init = isa<ConstantInt>(PN->getIncomingValue(0)) ? 0 : 1;
+    Value *Inc = PN->getIncomingValue(1 - Init);
+    if (!match(Inc, m_Add(m_Specific(PN), m_ConstantInt())) ||
+        SE.getUnsignedRangeMax(SE.getSCEV(PN)).getActiveBits() > 8)
+      continue;
+    if (Inc->hasOneUse() ||
+        SE.getUnsignedRangeMax(SE.getSCEV(Inc)).getActiveBits() <= 8)
+      NarrowStores.insert(PN);
+  }
   for (PHINode *PN : I16Phis)
-    Changed |= tryNarrowLoopIV(PN);
+    Changed |= narrowMaskedRecurrence(PN) || tryNarrowLoopIV(PN, NarrowStores.contains(PN));
 
   // Phase 2: narrow `(and i16 x, C)` where C < 256 to
   // `zext(and i8 (trunc x), C)`.  Runs after Phase 1 so the i16 PHI sibling
@@ -320,7 +390,7 @@ bool V6ClangTypeNarrowing::runOnFunction(Function &F) {
   return Changed;
 }
 
-bool V6ClangTypeNarrowing::tryNarrowLoopIV(PHINode *PN) {
+bool V6ClangTypeNarrowing::tryNarrowLoopIV(PHINode *PN, bool BoundedStore) {
   if (PN->getNumIncomingValues() != 2)
     return false;
 
@@ -351,7 +421,7 @@ bool V6ClangTypeNarrowing::tryNarrowLoopIV(PHINode *PN) {
   if (InitC->getValue().getActiveBits() > 8)
     return false;
 
-  // Recurrence must be `add i16 %PN, K` with K = -1 (down-counter) or
+  // Without a range proof, require `add i16 %PN, K` with K = -1 or
   // K = +1 (up-counter). Both keep the IV inside [0, 255] when the init
   // and exit bound both fit in i8 and the sequence walks from one to the
   // other without crossing 256 (verified per-comparison below).
@@ -372,7 +442,7 @@ bool V6ClangTypeNarrowing::tryNarrowLoopIV(PHINode *PN) {
   if (!StepC)
     return false;
   int64_t Step = StepC->getSExtValue();
-  if (Step != -1 && Step != 1)
+  if (!BoundedStore && Step != -1 && Step != 1)
     return false;
 
   // Collect extra (non-AddOp) users of PN.  After narrowing, each will be
@@ -451,7 +521,7 @@ bool V6ClangTypeNarrowing::tryNarrowLoopIV(PHINode *PN) {
   // If extra IV uses exist but there is no icmp to prove the loop bound,
   // we cannot verify the range ⊆ [0, 255] without SCEV.  Defer Case A
   // (exit replaced by pointer comparison by LPI) to a future SCEV pass.
-  if ((!ExtraPNUses.empty() || !ExtraAddUses.empty()) &&
+  if (!BoundedStore && (!ExtraPNUses.empty() || !ExtraAddUses.empty()) &&
       CmpsDirect.empty() && CmpsViaPtr.empty())
     return false;
 

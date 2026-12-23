@@ -78,7 +78,11 @@ exit:
 define i8 @inc_test(i8 %x) {
 ; CHECK-LABEL: inc_test:
 ; CHECK:      INR
-; CHECK:      JZ
+; CHECK-NOT:  CPI
+; CHECK:      JNZ [[NONZERO:\.LBB[0-9_]+]]
+; CHECK:      XRA A
+; CHECK:      [[NONZERO]]:
+; CHECK-NEXT: MVI A, 1
 ; CHECK-NOT:  CPI 0
   %i = add i8 %x, 1
   %c = icmp eq i8 %i, 0

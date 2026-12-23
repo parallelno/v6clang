@@ -156,6 +156,9 @@ public:
   }
 
   void addPreRegAlloc() override {
+    addPass(createV6ClangAccumulatorPlanningPass());
+    // Streaming stores leave the original word builds and offsets unused.
+    addPass(&DeadMachineInstructionElimID);
     addPass(createV6ClangDeadPhiConstPass());
     addPass(createV6ClangConstantSinkingPass());
 #ifndef NDEBUG
@@ -174,10 +177,9 @@ public:
 
   void addPreEmitPass() override {
     // Post-RA optimization pipeline per design §8.1 Phase 3.
-    // Order: AccumulatorPlanning → Peephole → LoadImmCombine → LoadStoreOpt →
+    // Order: Peephole → LoadImmCombine → LoadStoreOpt →
     //        XchgOpt → BranchOpt → ZeroTestOpt → RedundantFlagElim →
     //        SPTrickOpt → StaticDebugValues → CFI
-    addPass(createV6ClangAccumulatorPlanningPass());
     addPass(createV6ClangPeepholePass());
     addPass(createV6ClangLoadImmCombinePass());
     addPass(createV6ClangLoadStoreOptPass());

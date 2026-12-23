@@ -15,3 +15,11 @@ define i16 @gep_i16(ptr %base, i16 %idx) {
   %v = load i16, ptr %ptr
   ret i16 %v
 }
+
+; CHECK-LABEL: next_page:
+; CHECK: INR H
+; CHECK-NEXT: RET
+define ptr @next_page(ptr %p) {
+  %next = getelementptr i8, ptr %p, i16 256
+  ret ptr %next
+}

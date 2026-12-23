@@ -684,9 +684,153 @@ static void expandMemOpM(MachineBasicBlock &MBB, MachineInstr &MI,
         .addReg(V6Clang::SP, RegState::ImplicitDefine);
 }
 
+// Unroll only after allocation: early unrolling lets the DAG merge adjacent
+// stores into words, requiring extra address pairs and spills on the 8080.
+static MachineBasicBlock *streamPreheader(MachineInstr &Store) {
+  auto &Body = *Store.getParent();
+  const Function &F = Body.getParent()->getFunction();
+  if (F.hasOptSize() || F.hasOptNone() || Body.pred_size() != 2 ||
+      !Body.isSuccessor(&Body) || Body.succ_size() != 2 ||
+      !Store.hasOneMemOperand() || !(*Store.memoperands_begin())->isUnordered() ||
+      (*Store.memoperands_begin())->isAtomic() || !Body.getBasicBlock() ||
+      Body.hasAddressTaken() || Body.getFirstNonDebugInstr() != Store.getIterator())
+    return nullptr;
+  const Instruction *Term = Body.getBasicBlock()->getTerminator();
+  if (auto *ID = Term->getMetadata(LLVMContext::MD_loop))
+    for (const auto &Op : ID->operands())
+      if (auto *Node = dyn_cast_or_null<MDNode>(Op.get()))
+        if (Node->getNumOperands())
+          if (auto *Name = dyn_cast_or_null<MDString>(Node->getOperand(0)))
+            if (Name->getString().starts_with("llvm.loop.unroll") ||
+                Name->getString() == "llvm.loop.disable_nonforced")
+              return nullptr;
+  for (MachineBasicBlock *Pre : Body.predecessors())
+    if (Pre != &Body && Pre->succ_size() == 1)
+      return Pre;
+  return nullptr;
+}
+
+// Duplicate a small, single-memory-operation byte stream. Its private
+// countdown is the only operation omitted from each additional copy.
+static void unrollByteStream(MachineInstr &First, const TargetRegisterInfo &RI) {
+  auto *Pre = streamPreheader(First);
+  if (!Pre)
+    return;
+  auto &Body = *First.getParent();
+  auto Br = Body.getFirstTerminator();
+  if (Br == Body.end() || Br->getOpcode() != V6Clang::V6CLANG_BRCOND ||
+      Br->getOperand(0).getMBB() != &Body ||
+      Br->getOperand(1).getImm() != V6ClangCC::COND_NZ)
+    return;
+  MachineInstr *Dec = nullptr;
+  SmallVector<MachineInstr *, 8> Ops;
+  for (auto I = First.getIterator(); I != Br; ++I) {
+    if (I->getPreInstrSymbol() || I->getPostInstrSymbol() || I->isBundled())
+      return;
+    if (&*I != &First) {
+      switch (I->getOpcode()) {
+      case V6Clang::DCRr:
+        if (Dec || Ops.size() < 2)
+          return;
+        Dec = &*I;
+        continue;
+      case TargetOpcode::COPY:
+      case V6Clang::V6CLANG_INX16:
+        break;
+      case V6Clang::V6CLANG_MUL8_SHIFT_ADD:
+      case V6Clang::ADI:
+      case V6Clang::RLC:
+      case V6Clang::RRC:
+        if (Dec)
+          return;
+        break;
+      default:
+        return;
+      }
+    }
+    Ops.push_back(&*I);
+  }
+  if (!Dec || Ops.size() < 2 || Ops.size() > 7 ||
+      Ops[1]->getOpcode() != V6Clang::V6CLANG_INX16 ||
+      Ops[1]->getOperand(0).getReg() != V6Clang::HL ||
+      First.getOperand(First.getNumExplicitOperands() - 1).getReg() != V6Clang::HL)
+    return;
+  Register Count = Dec->getOperand(0).getReg();
+  if (Count == V6Clang::A || RI.regsOverlap(Count, V6Clang::HL) ||
+      llvm::any_of(Ops, [&](MachineInstr *I) {
+        return I->readsRegister(Count, &RI) || I->modifiesRegister(Count, &RI);
+      }))
+    return;
+  for (auto *Succ : Body.successors())
+    if (Succ->isLiveIn(V6Clang::FLAGS))
+      return;
+  for (auto &Init : llvm::reverse(*Pre)) {
+    if (Init.readsRegister(Count, &RI))
+      return;
+    if (!Init.modifiesRegister(Count, &RI))
+      continue;
+    if (Init.getOpcode() != V6Clang::MVIr || Init.getPreInstrSymbol() ||
+        !Init.getOperand(1).isImm() || Init.getOperand(1).getTargetFlags())
+      return;
+    unsigned Trips = Init.getOperand(1).getImm() & 255;
+    if (!Trips)
+      Trips = 256;
+    unsigned Factor = Ops.size() <= 3 ? 4 : 2;
+    if (Trips < 32 || Trips % Factor)
+      return;
+    Init.getOperand(1).setImm(Trips / Factor);
+    // Start each copy after all data updates (including copies after DCR).
+    for (unsigned N = 1; N < Factor; ++N)
+      for (MachineInstr *I : Ops)
+        Body.insert(Br, Body.getParent()->CloneMachineInstr(I));
+    Body.splice(Br, &Body, Dec->getIterator());
+    return;
+  }
+}
+
+static unsigned getFillFactor(MachineInstr &Store, MachineBasicBlock &Pre,
+                              const TargetRegisterInfo &RI) {
+  auto &Body = *Store.getParent();
+  auto It = Body.getFirstNonDebugInstr();
+  if (It == Body.end() || &*It != &Store || ++It == Body.end() ||
+      It->getOpcode() != V6Clang::V6CLANG_INX16 ||
+      It->getOperand(0).getReg() != V6Clang::HL ||
+      It->getOperand(1).getReg() != V6Clang::HL || It->getOperand(2).getImm() != 1)
+    return 1;
+  if (++It == Body.end() || It->getOpcode() != V6Clang::V6CLANG_BR_CC16_IMM ||
+      It->getOperand(0).getReg() != V6Clang::HL || !It->getOperand(1).isGlobal())
+    return 1;
+  const auto &End = It->getOperand(1);
+  if (End.getTargetFlags())
+    return 1;
+  int64_t CC = It->getOperand(2).getImm();
+  bool TakenLoops = It->getOperand(3).getMBB() == &Body;
+  if (CC != (TakenLoops ? V6ClangCC::COND_NZ : V6ClangCC::COND_Z))
+    return 1;
+  if (++It != Body.end() && (It->getOpcode() != V6Clang::JMP ||
+                              std::next(It) != Body.end()))
+    return 1;
+  for (const auto &MI : llvm::reverse(Pre)) {
+    if (!MI.modifiesRegister(V6Clang::HL, &RI))
+      continue;
+    if (MI.getOpcode() != V6Clang::LXI || !MI.getOperand(1).isGlobal() ||
+        MI.getOperand(1).getGlobal() != End.getGlobal() ||
+        MI.getPreInstrSymbol() || MI.getOperand(1).getTargetFlags())
+      return 1;
+    uint64_t Bytes = uint64_t(End.getOffset()) - MI.getOperand(1).getOffset();
+    if (Bytes >= 64 && Bytes <= 65535)
+      return Bytes % 8 == 0 ? 8 : Bytes % 4 == 0 ? 4 : 1;
+    return 1;
+  }
+  return 1;
+}
+
 bool V6ClangInstrInfo::expandPostRAPseudo(MachineInstr &MI) const {
   MachineBasicBlock &MBB = *MI.getParent();
   DebugLoc DL = MI.getDebugLoc();
+  if (MI.getOpcode() == V6Clang::V6CLANG_STORE8_P ||
+      MI.getOpcode() == V6Clang::V6CLANG_XRA_M_P)
+    unrollByteStream(MI, RI);
 
   // Speculatively insert annotation comment before expansion.
   // Removed in `default` case when no expansion occurs.
@@ -855,6 +999,29 @@ bool V6ClangInstrInfo::expandPostRAPseudo(MachineInstr &MI) const {
   //===------------------------------------------------------------------===//
   // M7: i16 arithmetic pseudo expansions
   //===------------------------------------------------------------------===//
+
+  case V6Clang::V6CLANG_MUL8_SHIFT_ADD: {
+    Register Dst = MI.getOperand(0).getReg();
+    Register Src = MI.getOperand(1).getReg();
+    unsigned Count = MI.getOperand(2).getImm();
+    BuildMI(MBB, MI, DL, get(V6Clang::MOVrr), V6Clang::A).addReg(Src);
+    for (unsigned I = 0; I < Count; ++I)
+      BuildMI(MBB, MI, DL, get(V6Clang::ADDr), V6Clang::A)
+          .addReg(V6Clang::A).addReg(V6Clang::A);
+    BuildMI(MBB, MI, DL, get(V6Clang::ADDr), V6Clang::A)
+        .addReg(V6Clang::A).addReg(Src);
+    if (Dst != V6Clang::A)
+      BuildMI(MBB, MI, DL, get(V6Clang::MOVrr), Dst).addReg(V6Clang::A);
+    MI.eraseFromParent();
+    return true;
+  }
+
+  case V6Clang::V6CLANG_INC_PAGE: {
+    Register Hi = RI.getSubReg(MI.getOperand(0).getReg(), V6Clang::sub_hi);
+    BuildMI(MBB, MI, DL, get(V6Clang::INRr), Hi).addReg(Hi);
+    MI.eraseFromParent();
+    return true;
+  }
 
   // O41: Pre-RA INX/DCX pseudos — expand to N copies of INX/DCX rp.
   case V6Clang::V6CLANG_INX16: {
@@ -1076,7 +1243,16 @@ bool V6ClangInstrInfo::expandPostRAPseudo(MachineInstr &MI) const {
 
     // --- Path A: one operand is HL, DstReg != HL ---
     // Use DAD + copy result out (via XCHG for DE, MOV pair for BC).
+    // With HL live across the backedge, the byte chain costs less than
+    // PUSH/DAD/MOV/MOV/POP. Keep DAD before spills: their saves can fold.
+    bool UseByteChain = DstReg == V6Clang::BC && MBB.isSuccessor(&MBB) &&
+                        isFlagsDefDead(MI) &&
+                        getV6ClangOptMode(*MBB.getParent()) == V6ClangOptMode::Speed &&
+                        std::next(MI.getIterator()) != MBB.end() &&
+                        std::next(MI.getIterator())->isTerminator();
     if (DstReg != V6Clang::HL &&
+        (!UseByteChain ||
+         isRegDeadAfter(MBB, MI.getIterator(), V6Clang::HL, &RI)) &&
         (LhsReg == V6Clang::HL || RhsReg == V6Clang::HL)) {
       Register OtherReg = (LhsReg == V6Clang::HL) ? RhsReg : LhsReg;
       bool HLDead = isRegDeadAfter(MBB, MI.getIterator(), V6Clang::HL, &RI);
@@ -1708,6 +1884,19 @@ bool V6ClangInstrInfo::expandPostRAPseudo(MachineInstr &MI) const {
       case V6ClangCC::COND_NC: JccOpc = V6Clang::JNC; break;
       case V6ClangCC::COND_M:  JccOpc = V6Clang::JM;  break;
       case V6ClangCC::COND_P:  JccOpc = V6Clang::JP;  break;
+      }
+
+      // The immediate is the minuend. For 0xNNff - reg the low
+      // subtraction can never borrow, so only the high byte affects CY.
+      if ((CC == V6ClangCC::COND_C || CC == V6ClangCC::COND_NC) &&
+          RhsOp.isImm() && (RhsOp.getImm() & 0xff) == 0xff) {
+        auto MIB = BuildMI(MBB, MI, DL, get(V6Clang::MVIr), V6Clang::A);
+        addImmHi(MIB);
+        BuildMI(MBB, MI, DL, get(V6Clang::CMPr))
+            .addReg(V6Clang::A).addReg(LhsHi);
+        BuildMI(MBB, MI, DL, get(JccOpc)).addMBB(Target);
+        MI.eraseFromParent();
+        return true;
       }
 
       {
@@ -2591,7 +2780,8 @@ bool V6ClangInstrInfo::expandPostRAPseudo(MachineInstr &MI) const {
     if (DstReg == V6Clang::DE && SrcReg == V6Clang::DE) {
       BuildMI(MBB, MI, DL, get(V6Clang::XCHG));
       BuildMI(MBB, MI, DL, get(V6Clang::XRAr), V6Clang::A)
-          .addReg(V6Clang::A).addReg(V6Clang::A);
+          .addReg(V6Clang::A, RegState::Undef)
+          .addReg(V6Clang::A, RegState::Undef);
       for (unsigned i = 0; i < 8 - ShAmt; ++i) {
         BuildMI(MBB, MI, DL, get(V6Clang::DAD)).addReg(V6Clang::HL);
         BuildMI(MBB, MI, DL, get(V6Clang::ADCr), V6Clang::A)
@@ -2610,7 +2800,8 @@ bool V6ClangInstrInfo::expandPostRAPseudo(MachineInstr &MI) const {
     if (SrcReg != V6Clang::HL)
       copyPhysReg(MBB, MI, DL, V6Clang::HL, SrcReg, /*KillSrc=*/false);
     BuildMI(MBB, MI, DL, get(V6Clang::XRAr), V6Clang::A)
-        .addReg(V6Clang::A).addReg(V6Clang::A);
+        .addReg(V6Clang::A, RegState::Undef)
+        .addReg(V6Clang::A, RegState::Undef);
     for (unsigned i = 0; i < 8 - ShAmt; ++i) {
       BuildMI(MBB, MI, DL, get(V6Clang::DAD)).addReg(V6Clang::HL);
       BuildMI(MBB, MI, DL, get(V6Clang::ADCr), V6Clang::A)
@@ -3144,7 +3335,25 @@ bool V6ClangInstrInfo::expandPostRAPseudo(MachineInstr &MI) const {
 
     if (AddrReg == V6Clang::HL) {
       // Row 1: direct.  2B / 12cc.
-      BuildMI(MBB, MI, DL, get(V6Clang::MVIM)).addImm(Imm);
+      auto *Pre = streamPreheader(MI);
+      unsigned Factor = Pre ? getFillFactor(MI, *Pre, RI) : 1;
+      Register ValueReg;
+      if (Factor > 1) {
+        ValueReg = findDeadGR8AtMI(MI, MBB, &RI, V6Clang::HL);
+        if (ValueReg) {
+          BuildMI(*Pre, Pre->getFirstTerminator(), DL, get(V6Clang::MVIr), ValueReg)
+              .addImm(Imm);
+          MBB.addLiveIn(ValueReg);
+        }
+      }
+      for (unsigned I = 0; I < Factor; ++I) {
+        if (I)
+          BuildMI(MBB, MI, DL, get(V6Clang::INX), V6Clang::HL).addReg(V6Clang::HL);
+        if (ValueReg)
+          BuildMI(MBB, MI, DL, get(V6Clang::MOVMr)).addReg(ValueReg);
+        else
+          BuildMI(MBB, MI, DL, get(V6Clang::MVIM)).addImm(Imm);
+      }
     } else {
       bool ADead = isRegDeadAtMI(V6Clang::A, MI, MBB, &RI);
       if (ADead) {
@@ -3159,8 +3368,11 @@ bool V6ClangInstrInfo::expandPostRAPseudo(MachineInstr &MI) const {
         BuildMI(MBB, MI, DL, get(V6Clang::XCHG));
       } else {
         // AddrReg == V6Clang::BC, A live.
-        bool HLDead = isRegDeadAtMI(V6Clang::HL, MI, MBB, &RI);
-        bool DEDead = isRegDeadAtMI(V6Clang::DE, MI, MBB, &RI);
+        // A later write to H alone does not kill a loop-carried L.
+        bool HLDead = isRegDeadAtMI(V6Clang::H, MI, MBB, &RI) &&
+                      isRegDeadAtMI(V6Clang::L, MI, MBB, &RI);
+        bool DEDead = isRegDeadAtMI(V6Clang::D, MI, MBB, &RI) &&
+                      isRegDeadAtMI(V6Clang::E, MI, MBB, &RI);
         if (HLDead) {
           // Row 5: BC + HL dead.  4B / 28cc.
           BuildMI(MBB, MI, DL, get(V6Clang::MOVrr), V6Clang::L).addReg(V6Clang::C);

@@ -44,13 +44,16 @@
 //===----------------------------------------------------------------------===//
 
 #include "V6Clang.h"
+#include "V6ClangInstrInfo.h"
 #include "MCTargetDesc/V6ClangMCTargetDesc.h"
 #include "llvm/ADT/DenseMap.h"
 #include "llvm/ADT/PostOrderIterator.h"
 #include "llvm/ADT/SmallVector.h"
+#include "llvm/CodeGen/LivePhysRegs.h"
 #include "llvm/CodeGen/MachineBasicBlock.h"
 #include "llvm/CodeGen/MachineFunctionPass.h"
 #include "llvm/CodeGen/MachineInstr.h"
+#include "llvm/CodeGen/MachineLoopInfo.h"
 #include "llvm/CodeGen/MachineOperand.h"
 #include "llvm/CodeGen/TargetRegisterInfo.h"
 #include "llvm/CodeGen/TargetSubtargetInfo.h"
@@ -99,6 +102,12 @@ public:
   }
 
   bool runOnMachineFunction(MachineFunction &MF) override;
+
+  void getAnalysisUsage(AnalysisUsage &AU) const override {
+    AU.addRequired<MachineLoopInfo>();
+    AU.setPreservesCFG();
+    MachineFunctionPass::getAnalysisUsage(AU);
+  }
 
 private:
   const TargetRegisterInfo *TRI = nullptr;
@@ -187,12 +196,39 @@ StateMap V6ClangRegValueForwarding::transfer(MachineBasicBlock &MBB,
                                          const StateMap &In, bool Transform,
                                          bool &Changed) {
   StateMap S = In;
+  const MCSymbol *AccSlot = nullptr;
 
   for (MachineInstr &MI : llvm::make_early_inc_range(MBB)) {
     if (MI.isDebugInstr())
       continue;
 
     unsigned Op = MI.getOpcode();
+
+    // Only private patched bytes, never ordinary (possibly device) memory.
+    // Keep this fact local: even a store through HL can alias the patch.
+    if ((Op == V6Clang::LDA || Op == V6Clang::STA) &&
+        MI.getOperand(1).isMCSymbol() &&
+        MI.getOperand(1).getTargetFlags() == V6ClangII::MO_PATCH_IMM &&
+        !MI.getPreInstrSymbol() && !MI.getPostInstrSymbol() &&
+        MI.memoperands_empty()) {
+      const MCSymbol *Slot = MI.getOperand(1).getMCSymbol();
+      if (Slot == AccSlot) {
+        if (Transform) {
+          MI.eraseFromParent();
+          Changed = true;
+        }
+        continue;
+      }
+      AccSlot = Slot;
+    } else if (Op == V6Clang::MVIr && MI.getOperand(0).getReg() == V6Clang::A &&
+               MI.getOperand(1).getTargetFlags() == V6ClangII::MO_PATCH_IMM) {
+      // Executing the patched MVI reads the slot itself. Keep its label
+      // and instruction, but a subsequent LDA of that byte is redundant.
+      AccSlot = MI.getPreInstrSymbol();
+    } else if (MI.mayStore() || MI.isCall() || MI.isInlineAsm() ||
+               MI.hasUnmodeledSideEffects() || MI.modifiesRegister(V6Clang::A, TRI)) {
+      AccSlot = nullptr;
+    }
 
     // --- Redundant register-to-register move ---------------------------
     if (Op == V6Clang::MOVrr) {
@@ -279,6 +315,68 @@ bool V6ClangRegValueForwarding::meetInto(StateMap &A, const StateMap &B) {
   return !ToErase.empty();
 }
 
+static bool canHoistConstant(const MachineInstr &Load, const MachineLoop &Loop,
+                             const TargetRegisterInfo &TRI) {
+  Register R = Load.getOperand(0).getReg();
+  if (R == V6Clang::SP)
+    return false;
+  for (const MachineBasicBlock *BB : Loop.blocks()) {
+    // A read before the load needs the incoming value on the first trip.
+    bool Before = BB == Loop.getHeader();
+    for (const MachineInstr &I : *BB) {
+      if (&I == &Load) {
+        Before = false;
+        continue;
+      }
+      if (I.isDebugInstr())
+        continue;
+      if (I.isCall() || I.isInlineAsm() || I.isBundled() ||
+          I.modifiesRegister(R, &TRI) || (Before && I.readsRegister(R, &TRI)))
+        return false;
+    }
+  }
+  return true;
+}
+
+// Allocation can rematerialize a constant in the loop to shorten its live
+// range. After pair expansion the destination may actually be invariant.
+static bool hoistLoopConstants(MachineLoop &Loop, const TargetRegisterInfo &TRI) {
+  auto *Pre = Loop.getLoopPreheader();
+  auto *Header = Loop.getHeader();
+  if (!Pre || Header->hasAddressTaken() || Header->isEHPad())
+    return false;
+  auto Insert = Pre->getFirstTerminator();
+  if (Insert != Pre->end() &&
+      (Insert->getOpcode() != V6Clang::JMP || Insert->getNumOperands() != 1 ||
+       Insert->isBundled() ||
+       std::next(Insert) != Pre->end()))
+    return false;
+
+  bool Changed = false;
+  for (MachineInstr &MI : llvm::make_early_inc_range(*Header)) {
+    if (MI.isTerminator())
+      break;
+    if ((MI.getOpcode() != V6Clang::MVIr && MI.getOpcode() != V6Clang::LXI) ||
+        !MI.getOperand(1).isImm() || isO61PatchedImm(MI) ||
+        MI.getPostInstrSymbol() || MI.isBundled() || MI.getNumOperands() != 2 ||
+        !canHoistConstant(MI, Loop, TRI))
+      continue;
+    Register R = MI.getOperand(0).getReg();
+    Pre->splice(Insert, Header, MI.getIterator());
+    for (MachineBasicBlock *BB : Loop.blocks())
+      BB->addLiveIn(R);
+    Changed = true;
+  }
+  if (Changed) {
+    for (MachineBasicBlock *BB : Loop.blocks())
+      BB->sortUniqueLiveIns();
+    recomputeLivenessFlags(*Pre);
+    for (MachineBasicBlock *BB : Loop.blocks())
+      recomputeLivenessFlags(*BB);
+  }
+  return Changed;
+}
+
 bool V6ClangRegValueForwarding::runOnMachineFunction(MachineFunction &MF) {
   if (DisableRegValueForwarding)
     return false;
@@ -341,9 +439,22 @@ bool V6ClangRegValueForwarding::runOnMachineFunction(MachineFunction &MF) {
   bool Changed = false;
   for (MachineBasicBlock &MBB : MF) {
     const StateMap &In = InState[MBB.getNumber()];
-    transfer(MBB, In, /*Transform=*/true, Changed);
+    bool BlockChanged = false;
+    transfer(MBB, In, /*Transform=*/true, BlockChanged);
+    if (BlockChanged) {
+      // Removing a reload extends the old value past its former kill.
+      recomputeLivenessFlags(MBB);
+      Changed = true;
+    }
   }
 
+  if (!MF.getFunction().hasOptNone()) {
+    auto &MLI = getAnalysis<MachineLoopInfo>();
+    for (MachineBasicBlock &MBB : MF)
+      if (MachineLoop *L = MLI.getLoopFor(&MBB))
+        if (L->getHeader() == &MBB)
+          Changed |= hoistLoopConstants(*L, *TRI);
+  }
   return Changed;
 }
 

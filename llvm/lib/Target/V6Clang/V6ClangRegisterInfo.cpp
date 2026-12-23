@@ -13,6 +13,7 @@
 #include "llvm/CodeGen/MachineFunction.h"
 #include "llvm/CodeGen/MachineFrameInfo.h"
 #include "llvm/CodeGen/MachineInstrBuilder.h"
+#include "llvm/CodeGen/MachineRegisterInfo.h"
 #include "llvm/CodeGen/TargetInstrInfo.h"
 #include "llvm/CodeGen/TargetSubtargetInfo.h"
 
@@ -34,6 +35,16 @@ V6ClangRegisterInfo::getCalleeSavedRegs(const MachineFunction *MF) const {
   // Per design §6.1: no callee-saved registers — all are caller-saved.
   static const MCPhysReg CalleeSavedRegs[] = {0};
   return CalleeSavedRegs;
+}
+
+ArrayRef<MCPhysReg> V6ClangRegisterInfo::getIntraCallClobberedRegs(
+    const MachineFunction *MF) const {
+  // IPRA cannot see physical register writes inside naked assembly bodies.
+  static const MCPhysReg Clobbers[] = {V6Clang::A, V6Clang::BC, V6Clang::DE,
+                                       V6Clang::HL, V6Clang::FLAGS};
+  if (MF && MF->getFunction().hasFnAttribute(Attribute::Naked))
+    return Clobbers;
+  return {};
 }
 
 const uint32_t *
@@ -61,6 +72,55 @@ BitVector V6ClangRegisterInfo::getReservedRegs(const MachineFunction &MF) const 
   }
 
   return Reserved;
+}
+
+bool V6ClangRegisterInfo::getRegAllocationHints(
+    Register VirtReg, ArrayRef<MCPhysReg> Order, SmallVectorImpl<MCPhysReg> &Hints,
+    const MachineFunction &MF, const VirtRegMap *VRM,
+    const LiveRegMatrix *Matrix) const {
+  bool Hard = TargetRegisterInfo::getRegAllocationHints(VirtReg, Order, Hints,
+                                                        MF, VRM, Matrix);
+  if (Hard || !llvm::is_contained(Order, V6Clang::HL))
+    return Hard;
+  // Only HL supports ALU operations on memory. A plain accumulator load
+  // can use LDAX instead when another pointer in the block needs HL.
+  const MachineBasicBlock *StrideBlock = nullptr;
+  for (const MachineInstr &MI : MF.getRegInfo().use_nodbg_instructions(VirtReg)) {
+    switch (MI.getOpcode()) {
+    case V6Clang::V6CLANG_SUB16:
+    case V6Clang::V6CLANG_ADD16:
+      // Reserve HL for the pointer. BC can supply DAD B and either a
+      // second DAD B via XCHG or a distance decrement via SUB C/SBB B.
+      if (MI.getOperand(0).getReg() == MI.getOperand(1).getReg() &&
+          MI.getOperand(2).getReg() == VirtReg &&
+          MI.getOperand(0).getReg() != VirtReg &&
+          MI.getParent()->isSuccessor(MI.getParent()) &&
+          llvm::is_contained(Order, V6Clang::BC)) {
+        if (StrideBlock == MI.getParent()) {
+          llvm::erase(Hints, V6Clang::BC);
+          Hints.insert(Hints.begin(), V6Clang::BC);
+          return false;
+        }
+        StrideBlock = MI.getParent();
+      }
+      break;
+    case V6Clang::V6CLANG_STORE8_IMM_P:
+      if (!MI.getParent()->isSuccessor(MI.getParent()))
+        break;
+      [[fallthrough]];
+    case V6Clang::V6CLANG_ADD_M_P:
+    case V6Clang::V6CLANG_SUB_M_P:
+    case V6Clang::V6CLANG_ANA_M_P:
+    case V6Clang::V6CLANG_ORA_M_P:
+    case V6Clang::V6CLANG_XRA_M_P:
+      llvm::erase(Hints, V6Clang::HL);
+      Hints.insert(Hints.begin(), V6Clang::HL);
+      return false;
+    default:
+      break;
+    }
+  }
+  return false;
 }
 
 const TargetRegisterClass *

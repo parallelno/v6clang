@@ -120,7 +120,7 @@ Key entry points:
 - [Calling Convention](docs/V6ClangCallingConvention.md) — register/stack argument passing, frame layout
 - [Optimization Passes](docs/V6ClangOptimization.md) — 8 custom passes with toggle flags
 - [Instruction Timings](docs/V6ClangInstructionTimings.md) — cycle costs for all 8080 instructions
-- [Benchmarks](docs/benchmarks.md) — head-to-head vs c8080 and z88dk on shared C programs
+- [Benchmarks](tests/benchmarks/results.md) — runtime and compiler comparisons
 
 ## Samples
 
@@ -136,9 +136,9 @@ V6CLANG is benchmarked head-to-head against [c8080](https://github.com/Aleksey-F
 and [z88dk](https://github.com/z88dk/z88dk) (sccz80 backend) on five pure-C
 programs (`bsort`, `sieve`, `fib_crc`, `fannkuch`, `lfsr16`).
 
-- Reproduce: `python tests/benchmarks_c/run_benchmarks.py`
-- Latest results: [docs/benchmarks.md](docs/benchmarks.md)
-- Source + how-to add new compilers/programs: [tests/benchmarks_c/](tests/benchmarks_c/README.md)
+- Reproduce: `python tests/benchmarks/run_benchmarks.py`
+- Latest results: [benchmark report](tests/benchmarks/results.md)
+- Sources and setup: [tests/benchmarks/](tests/benchmarks/README.md)
 
 ## License
 

@@ -91,10 +91,10 @@ def main():
 
         # Benchmark correctness suite — checks checksums only (cycles are informational).
         # Skipped with --no-benchmarks because each run can take 2+ minutes.
-        bench_script = root / "tests" / "benchmarks_c" / "run_benchmarks.py"
+        bench_script = root / "tests" / "benchmarks" / "run_benchmarks.py"
         if bench_script.exists() and not args.no_benchmarks:
             ok = run_suite(
-                "Benchmark Correctness (v6clang + others)",
+                "Benchmark Correctness (runtime + compiler comparisons)",
                 [sys.executable, str(bench_script)],
                 root,
                 timeout=1800,  # 30 min — worst case: all programs hit MAX_CYCLES

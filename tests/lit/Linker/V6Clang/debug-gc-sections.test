@@ -6,6 +6,7 @@
 # RUN: llvm-readelf -S %t/out.elf | FileCheck %s --check-prefix=SECTIONS
 # RUN: llvm-readelf -r %t/out.elf | FileCheck %s --check-prefix=RELOCS
 # RUN: llvm-readelf -x .debug_line %t/out.elf | FileCheck %s --check-prefix=LINES
+# RUN: llvm-dwarfdump --debug-info --debug-addr %t/out.elf | FileCheck %s --check-prefix=DEAD-INFO
 # RUN: llvm-dwarfdump --verify %t/out.elf
 
 # SYMS-DAG: _start
@@ -28,6 +29,11 @@
 # .text.dead was garbage-collected. Consumers accept rows only inside a final
 # executable section, preserving live.c mappings and rejecting this dead row.
 # LINES: ffff
+
+# Discarded code's metadata may remain; its address is invalidated rather than
+# retaining the code through non-allocating debug relocations.
+# DEAD-INFO: dead
+# DEAD-INFO: {{dead code|0xffff}}
 
 #--- live.ll
 target datalayout = "e-p:16:8-i1:8-i8:8-i16:8-i32:8-i64:8-n8:16-S8"

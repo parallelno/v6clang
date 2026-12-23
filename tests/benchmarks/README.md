@@ -1,17 +1,21 @@
-# V6CLANG C-compiler benchmarks
+# V6CLANG benchmarks
 
 Head-to-head cycle-count comparison of **v6clang** (this repo) against other
 i8080-capable C compilers, run on the cycle-accurate `v6emul` emulator.
 
-See [docs/benchmarks.md](../../docs/benchmarks.md) for the latest results.
+The [single results report](results.md) covers the shared C benchmarks,
+the assembly runtime benchmarks in [`runtime/`](runtime/), and the x80cc
+comparison kernels. The M12 integration tests still print their own timings
+to the console; they do not generate a separate benchmark report.
 
 ## Compilers covered
 
 | Compiler | Source | Acquisition |
 |---|---|---|
-| v6clang  | this repo | already built; uses `dist/v6clang-2026.04.27-windows-x64/bin/clang.exe` |
+| v6clang  | this repo | already built; uses `llvm-build/bin/clang.exe` |
 | c8080    | https://github.com/Aleksey-F-Morozov/c8080 | separately installed executable configured by `C8080` |
 | z88dk    | https://github.com/z88dk/z88dk             | optional installation root configured by `Z88DK`; skipped if unavailable |
+| x80cc    | https://github.com/CityAceE/x80cc         | optional `X80CC` executable for its comparison kernels |
 | ACK      | https://github.com/davidgiven/ack          | not yet integrated (Windows build is non-trivial) |
 
 SDCC is intentionally not benchmarked: it has no pure-8080 target — its
@@ -20,7 +24,7 @@ execute.
 
 ## Benchmark programs
 
-All three are pure ANSI C, no stdlib calls, deterministic inputs, finite
+These five programs use pure ANSI C, no stdlib calls, deterministic inputs, finite
 runtime, and end with `bench_finish(checksum)` which writes a single byte to
 port 0xED then HLTs.
 
@@ -58,15 +62,16 @@ ROM packaging:
 ## Running
 
 ```powershell
-python tests/benchmarks_c/run_benchmarks.py
+python tests/benchmarks/run_benchmarks.py
 ```
 
 This compiles every (compiler × program) combination, executes each ROM
 through `v6emul`, validates checksums, and writes the result table to
-[docs/benchmarks.md](../../docs/benchmarks.md).
+[`results.md`](results.md). A failed benchmark returns a nonzero exit code.
 
 The driver also emits one assembly listing per (compiler × opt-level) pair
-into `tests/benchmarks_c/asm/` for side-by-side analysis:
+into `tests/benchmarks/build/listings/` for side-by-side analysis.
+Existing reference listings are kept separately in [`asm/`](asm/):
 
 * `v6clang_<prog>_<O1|O2|Os>.s` — clang `-S` output.
 * `c8080_<prog>.asm` — c8080 native listing (`-a`).
@@ -75,10 +80,34 @@ into `tests/benchmarks_c/asm/` for side-by-side analysis:
 Prerequisites:
 
 * Python 3.9+
-* `dist/v6clang-2026.04.27-windows-x64/bin/clang.exe` exists (build the dist target if needed)
-* `C8080` points to the installed `c8080.exe`
+* `llvm-build/bin/clang.exe` exists
+* `V6ASM` points to the installed `v6asm.exe` for the four assembly benchmarks
+* Optional: `C8080` points to the installed `c8080.exe`
 * `V6EMUL` points to the installed `v6emul.exe`
 * Optional: `Z88DK` points to the installation root containing `bin/zcc.exe` and `lib/config`; if absent, the runner skips only the z88dk submatrix
+
+### x80cc comparison kernels
+
+The same command runs the 14 non-recursive kernels from the x80cc
+comparison when the upstream source is available. Save
+[the upstream `kernels.c`](https://x80cc.zx-pk.com/bench/kernels.c) as
+`tests/benchmarks/build/x80cc/kernels.c`, or set `X80CC_BENCH` to the
+directory containing it. The measured source has SHA-256
+`26b3dda24afd6766abc38f29856161a4fd3cec25a2969a2833362fcd1189f8c7`.
+The runner derives a separate V6CLANG source by removing `fib` and `k_fib`;
+the remaining functions and inlining decisions are unchanged. The source
+is not bundled, and the runner does not download tools or fixtures.
+
+Extract the [x80cc Windows 0.12.0 release](https://github.com/CityAceE/x80cc/releases/tag/v0.12.0)
+alongside `kernels.c` so that `x80cc-*/bin/x80cc.exe` is discoverable, or set
+`X80CC` to the executable directly. Put `sjasmplus.exe` alongside `x80cc.exe`
+or on `PATH` for the test target. Without the source at the default location, the suite is marked
+skipped; without x80cc, V6CLANG still runs against the reference checksums.
+Both compilers use `-O2`, and all
+14 kernels must halt with their expected 16-bit checksum in HL. To time
+only the kernel, the runner first subtracts the same ROM's startup and
+shutdown cycles measured with `main` replaced by a return instruction,
+then subtracts the corrected `k_none` baseline.
 
 ## Adding a new compiler
 

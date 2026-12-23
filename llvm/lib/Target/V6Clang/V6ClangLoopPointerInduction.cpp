@@ -27,10 +27,12 @@
 
 #include "V6Clang.h"
 #include "llvm/Analysis/LoopInfo.h"
+#include "llvm/Analysis/ScalarEvolution.h"
 #include "llvm/IR/Dominators.h"
 #include "llvm/IR/Function.h"
 #include "llvm/IR/IRBuilder.h"
 #include "llvm/IR/Instructions.h"
+#include "llvm/IR/PatternMatch.h"
 #include "llvm/Pass.h"
 #include "llvm/Support/CommandLine.h"
 
@@ -58,22 +60,22 @@ public:
 
   void getAnalysisUsage(AnalysisUsage &AU) const override {
     AU.addRequired<LoopInfoWrapperPass>();
+    AU.addRequired<ScalarEvolutionWrapperPass>();
   }
 
 private:
-  /// Find the integer counter IV: phi [0, preheader], [counter+step, latch].
-  /// Returns the phi and its step (must be a positive constant).
-  PHINode *findCounterIV(Loop *L, int64_t &Step);
+  SmallPtrSet<PHINode *, 4> DistanceCandidates;
+  PHINode *findCounterIV(Loop *L, Value *&Step);
 
   /// Try to convert a GEP that uses the counter IV into a running pointer.
-  bool convertGEP(Loop *L, PHINode *CounterIV, int64_t Step,
+  bool convertGEP(Loop *L, PHINode *CounterIV, Value *Step,
                   GetElementPtrInst *GEP, PHINode *&CreatedPhi);
 
   /// Process a single loop.
   bool processLoop(Loop *L);
 
   /// Try to rewrite the loop exit condition to use a pointer IV.
-  bool rewriteExitCondition(Loop *L, PHINode *CounterIV, int64_t Step,
+  bool rewriteExitCondition(Loop *L, PHINode *CounterIV, Value *Step,
                             PHINode *PtrPhi, Value *PtrBase);
 };
 
@@ -81,7 +83,7 @@ private:
 
 char V6ClangLoopPointerInduction::ID = 0;
 
-PHINode *V6ClangLoopPointerInduction::findCounterIV(Loop *L, int64_t &Step) {
+PHINode *V6ClangLoopPointerInduction::findCounterIV(Loop *L, Value *&Step) {
   BasicBlock *Header = L->getHeader();
   BasicBlock *Latch = L->getLoopLatch();
   BasicBlock *Preheader = L->getLoopPreheader();
@@ -89,22 +91,21 @@ PHINode *V6ClangLoopPointerInduction::findCounterIV(Loop *L, int64_t &Step) {
     return nullptr;
 
   for (PHINode &PN : Header->phis()) {
-    if (!PN.getType()->isIntegerTy())
+    // LSR can put a separate i8 value recurrence before the address IV.
+    // Only a pointer-width index advances modulo the address space.
+    if (!PN.getType()->isIntegerTy(16))
       continue;
 
-    // Check start value from preheader is 0.
-    Value *StartVal = PN.getIncomingValueForBlock(Preheader);
-    auto *StartCI = dyn_cast<ConstantInt>(StartVal);
-    if (!StartCI || !StartCI->isZero())
+    if (!llvm::any_of(PN.users(), [](User *U) { return isa<GetElementPtrInst>(U); }))
       continue;
 
-    // Check latch value is counter + constant.
+    // The initial index need not be zero, e.g. a fill starting at buf+100.
     Value *LatchVal = PN.getIncomingValueForBlock(Latch);
     auto *AddInst = dyn_cast<BinaryOperator>(LatchVal);
     if (!AddInst || AddInst->getOpcode() != Instruction::Add)
       continue;
 
-    // One operand should be the phi, the other a positive constant.
+    // The stride can be a value computed by an enclosing loop.
     Value *Other = nullptr;
     if (AddInst->getOperand(0) == &PN)
       Other = AddInst->getOperand(1);
@@ -114,17 +115,26 @@ PHINode *V6ClangLoopPointerInduction::findCounterIV(Loop *L, int64_t &Step) {
       continue;
 
     auto *StepCI = dyn_cast<ConstantInt>(Other);
-    if (!StepCI || StepCI->isNegative() || StepCI->isZero())
+    if (!L->isLoopInvariant(Other) ||
+        (StepCI && (StepCI->isNegative() || StepCI->isZero())))
+      continue;
+    // An ordered exit still needs the index. Avoid an extra pointer if
+    // another recurrence already competes with it and the variable stride.
+    if (!StepCI && !llvm::hasSingleElement(Header->phis()))
+      continue;
+    if (StepCI && !StepCI->isOne() &&
+        PN.getIncomingValueForBlock(Preheader) !=
+            ConstantInt::get(PN.getType(), 0))
       continue;
 
-    Step = StepCI->getSExtValue();
+    Step = Other;
     return &PN;
   }
   return nullptr;
 }
 
 bool V6ClangLoopPointerInduction::convertGEP(Loop *L, PHINode *CounterIV,
-                                           int64_t Step,
+                                           Value *Step,
                                            GetElementPtrInst *GEP,
                                            PHINode *&CreatedPhi) {
   Value *Base = nullptr;
@@ -147,7 +157,7 @@ bool V6ClangLoopPointerInduction::convertGEP(Loop *L, PHINode *CounterIV,
   }
 
   // The index must be the counter IV.
-  if (Index != CounterIV)
+  if (Index != CounterIV || !GEP->getResultElementType()->isIntegerTy(8))
     return false;
 
   // The base must be loop-invariant (typically a global or alloca).
@@ -169,14 +179,15 @@ bool V6ClangLoopPointerInduction::convertGEP(Loop *L, PHINode *CounterIV,
   IRBuilder<> Builder(Header, Header->getFirstInsertionPt());
   PHINode *PtrPhi = Builder.CreatePHI(GEP->getType(), 2, "ptr.iv");
 
-  // Start value: the base pointer.
-  PtrPhi->addIncoming(Base, Preheader);
+  IRBuilder<> PreBuilder(Preheader->getTerminator());
+  Value *Start = CounterIV->getIncomingValueForBlock(Preheader);
+  PtrPhi->addIncoming(PreBuilder.CreateGEP(PreBuilder.getInt8Ty(), Base, Start),
+                      Preheader);
 
   // Step: gep ptr, Step at the end of the latch block.
   IRBuilder<> LatchBuilder(Latch->getTerminator());
-  Value *StepVal = LatchBuilder.getInt16(Step);
   Value *NextPtr = LatchBuilder.CreateGEP(
-      Type::getInt8Ty(GEP->getContext()), PtrPhi, StepVal, "ptr.next");
+      Type::getInt8Ty(GEP->getContext()), PtrPhi, Step, "ptr.next");
 
   PtrPhi->addIncoming(NextPtr, Latch);
 
@@ -188,8 +199,29 @@ bool V6ClangLoopPointerInduction::convertGEP(Loop *L, PHINode *CounterIV,
   return true;
 }
 
+// The low-byte test already loops on nonzero. Count completed groups only
+// on its exit edge so that the hot path needs no extra instructions.
+static void countGroups(BranchInst *Br, BasicBlock *Pre, Value *Groups) {
+  BasicBlock *Body = Br->getParent();
+  unsigned ExitIndex = Br->getSuccessor(0) == Body ? 1 : 0;
+  BasicBlock *Exit = Br->getSuccessor(ExitIndex);
+  BasicBlock *Carry = BasicBlock::Create(Body->getContext(), "count.high",
+                                        Body->getParent(), Exit);
+  Br->setSuccessor(ExitIndex, Carry);
+  IRBuilder<> B(Carry);
+  auto *Hi = PHINode::Create(B.getInt8Ty(), 3, "count.hi", &Body->front());
+  Hi->addIncoming(Groups, Pre);
+  Hi->addIncoming(Hi, Body);
+  Value *HiNext = B.CreateSub(Hi, B.getInt8(1));
+  auto *HighBranch = B.CreateCondBr(B.CreateICmpNE(HiNext, B.getInt8(0)), Body, Exit);
+  HighBranch->setMetadata(LLVMContext::MD_loop, Br->getMetadata(LLVMContext::MD_loop));
+  for (PHINode &PN : Body->phis())
+    PN.addIncoming(&PN == Hi ? HiNext : PN.getIncomingValueForBlock(Body), Carry);
+  Exit->replacePhiUsesWith(Body, Carry);
+}
+
 bool V6ClangLoopPointerInduction::rewriteExitCondition(
-    Loop *L, PHINode *CounterIV, int64_t Step,
+    Loop *L, PHINode *CounterIV, Value *Step,
     PHINode *PtrPhi, Value *PtrBase) {
   // Find the increment: counter.next = counter + step
   BasicBlock *Latch = L->getLoopLatch();
@@ -198,29 +230,33 @@ bool V6ClangLoopPointerInduction::rewriteExitCondition(
   if (!CounterInc)
     return false;
 
-  // Find the icmp using counter.next.
-  ICmpInst *ExitCmp = nullptr;
-  ConstantInt *ExitLimit = nullptr;
-  for (User *U : CounterInc->users()) {
-    auto *Cmp = dyn_cast<ICmpInst>(U);
-    if (!Cmp)
-      continue;
-    // Match: icmp eq counter.next, <limit>
-    if (Cmp->getPredicate() != ICmpInst::ICMP_EQ &&
-        Cmp->getPredicate() != ICmpInst::ICMP_NE)
-      continue;
-    Value *CmpLimit = (Cmp->getOperand(0) == CounterInc)
-                          ? Cmp->getOperand(1)
-                          : Cmp->getOperand(0);
-    auto *CI = dyn_cast<ConstantInt>(CmpLimit);
-    if (!CI)
-      continue;
-    ExitCmp = Cmp;
-    ExitLimit = CI;
-    break;
+  auto *Branch = dyn_cast<BranchInst>(Latch->getTerminator());
+  if (!Branch || !Branch->isConditional() || !L->isLoopExiting(Latch))
+    return false;
+  auto *ExitCmp = dyn_cast<ICmpInst>(Branch->getCondition());
+  if (DistanceCandidates.contains(CounterIV) && CounterIV->hasOneUse()) {
+    // j + step < limit iff (limit - 1 - j) >= step. Both the initial
+    // bound and non-wrapping addition have been proved before rewriting.
+    BasicBlock *Pre = L->getLoopPreheader();
+    IRBuilder<> Init(Pre->getTerminator());
+    Value *Last = Init.CreateSub(ExitCmp->getOperand(1), Init.getInt16(1));
+    Value *Dist = Init.CreateSub(Last, CounterIV->getIncomingValueForBlock(Pre));
+    auto *Remaining = PHINode::Create(Init.getInt16Ty(), 2, "distance", CounterIV);
+    Remaining->addIncoming(Dist, Pre);
+    IRBuilder<> B(Branch);
+    Remaining->addIncoming(B.CreateSub(Remaining, Step), Latch);
+    Branch->setCondition(B.CreateICmpUGE(Remaining, Step));
+    ExitCmp->eraseFromParent();
+    CounterIV->removeIncomingValue(Latch, false);
+    CounterInc->eraseFromParent();
+    CounterIV->eraseFromParent();
+    return true;
   }
-
-  if (!ExitCmp || !ExitLimit)
+  if (!ExitCmp || !ExitCmp->isEquality() || !ExitCmp->hasOneUse() ||
+      ExitCmp->getOperand(0) != CounterInc)
+    return false;
+  auto *ExitLimit = dyn_cast<ConstantInt>(ExitCmp->getOperand(1));
+  if (!ExitLimit)
     return false;
 
   // Compute end-of-pointer: PtrBase + ExitLimit.
@@ -234,37 +270,76 @@ bool V6ClangLoopPointerInduction::rewriteExitCondition(
 
   BasicBlock *Preheader = L->getLoopPreheader();
   IRBuilder<> PreBuilder(Preheader->getTerminator());
-  Value *EndOffsetVal = PreBuilder.getInt16(EndOffset);
-  Value *EndPtr = PreBuilder.CreateGEP(
-      Type::getInt8Ty(ExitCmp->getContext()), PtrBase, EndOffsetVal,
-      "ptr.end");
-
-  // Find the pointer increment (ptr.next) corresponding to PtrPhi.
-  Value *PtrNext = PtrPhi->getIncomingValueForBlock(Latch);
-
-  // Insert the new icmp right after ptr.next to maintain dominance.
-  // ptr.next is a GEP inserted before the latch terminator, and the old
-  // ExitCmp may appear earlier in the block.
-  auto *PtrNextInst = cast<Instruction>(PtrNext);
-  IRBuilder<> CmpBuilder(PtrNextInst->getNextNode());
-  Value *NewCmp = CmpBuilder.CreateICmp(ExitCmp->getPredicate(),
-                                         PtrNext, EndPtr, "ptr.exit");
+  IRBuilder<> CmpBuilder(Branch);
+  Value *Next = PtrPhi->getIncomingValueForBlock(Latch);
+  Value *Limit = nullptr;
+  // A second, wrapping byte IV can supply the exit flag for a full page.
+  // Only use a defined, unflagged increment: a poison IV must not control
+  // a branch that was previously independent of it.
+  auto *Start = dyn_cast<ConstantInt>(CounterIV->getIncomingValueForBlock(Preheader));
+  bool UnitStride = Step == CmpBuilder.getInt16(1);
+  bool ExitOnEqual =
+      Branch->getSuccessor(ExitCmp->getPredicate() == ICmpInst::ICMP_EQ ? 1 : 0)
+      == L->getHeader();
+  unsigned Pages = ExitLimit->getZExtValue() / 256;
+  bool WholePages = UnitStride && Start && Start->isZero() && Pages &&
+                    EndOffset % 256 == 0 && ExitOnEqual;
+  bool CanGroup = WholePages && Pages > 1 && L->getNumBlocks() == 1 &&
+                  !Latch->getParent()->hasOptSize() && !Latch->getParent()->hasOptNone() &&
+                  CounterIV->hasOneUse() && CounterInc->hasNUses(2) &&
+                  std::distance(Latch->phis().begin(), Latch->phis().end()) == 3;
+  if (WholePages && (Pages == 1 || CanGroup)) {
+    for (PHINode &PN : L->getHeader()->phis()) {
+      if (!PN.getType()->isIntegerTy(8) ||
+          PN.getIncomingValueForBlock(Preheader) != CmpBuilder.getInt8(0))
+        continue;
+      auto *Inc = dyn_cast<BinaryOperator>(PN.getIncomingValueForBlock(Latch));
+      // Any odd increment visits every byte exactly once before wrapping.
+      if (Inc && Inc->getOpcode() == Instruction::Add &&
+          Inc->getOperand(0) == &PN && isa<ConstantInt>(Inc->getOperand(1)) &&
+          cast<ConstantInt>(Inc->getOperand(1))->getValue()[0] &&
+          !Inc->hasNoSignedWrap() && !Inc->hasNoUnsignedWrap()) {
+        Next = Inc;
+        Limit = CmpBuilder.getInt8(0);
+        break;
+      }
+    }
+  }
+  // An independent byte countdown is cheap for a page of byte operations,
+  // but not if a word reduction or a second pointer needs the same registers.
+  bool ShortOuter = !L->getSubLoops().empty() && UnitStride && Start &&
+                    Start->isZero() && ExitOnEqual && EndOffset > 0 &&
+                    EndOffset <= 256;
+  if (!Limit && ((WholePages && Pages == 1 && L->getNumBlocks() == 1) ||
+                 ShortOuter) && CounterIV->hasOneUse() &&
+      CounterInc->hasNUses(2) && !Latch->getParent()->hasOptNone() &&
+      llvm::all_of(L->getHeader()->phis(), [&](PHINode &P) {
+        return &P == CounterIV || &P == PtrPhi || P.getType()->isIntegerTy(8);
+      })) {
+    auto *Count = PHINode::Create(CmpBuilder.getInt8Ty(), 2, "remaining",
+                                  &L->getHeader()->front());
+    Count->addIncoming(CmpBuilder.getInt8(EndOffset), Preheader);
+    Next = CmpBuilder.CreateSub(Count, CmpBuilder.getInt8(1));
+    Count->addIncoming(Next, Latch);
+    Limit = CmpBuilder.getInt8(0);
+  }
+  if (!Limit)
+    Limit = PreBuilder.CreateGEP(PreBuilder.getInt8Ty(), PtrBase,
+                                 PreBuilder.getInt16(EndOffset), "ptr.end");
+  Value *NewCmp = CmpBuilder.CreateICmp(ExitCmp->getPredicate(), Next, Limit,
+                                       "ptr.exit");
   ExitCmp->replaceAllUsesWith(NewCmp);
   ExitCmp->eraseFromParent();
 
-  // Now the counter IV and its increment may be dead.
-  // Remove the increment if only used by the counter phi.
-  if (CounterInc->hasOneUse()) {
-    User *OnlyUser = *CounterInc->user_begin();
-    if (OnlyUser == CounterIV) {
-      CounterIV->replaceAllUsesWith(UndefValue::get(CounterIV->getType()));
-      CounterInc->eraseFromParent();
-      CounterIV->eraseFromParent();
-    }
-  } else if (CounterInc->use_empty()) {
+  // The counter may still supply data, not just addresses.
+  if (CounterInc->hasOneUse() && CounterIV->hasOneUse()) {
+    CounterIV->removeIncomingValue(Latch, false);
     CounterInc->eraseFromParent();
-    if (CounterIV->use_empty())
-      CounterIV->eraseFromParent();
+    CounterIV->eraseFromParent();
+  }
+  if (CanGroup && Next->getType()->isIntegerTy(8)) {
+    Branch->setMetadata(LLVMContext::MD_prof, nullptr);
+    countGroups(Branch, Preheader, CmpBuilder.getInt8(Pages));
   }
 
   return true;
@@ -275,28 +350,147 @@ bool V6ClangLoopPointerInduction::runOnFunction(Function &F) {
     return false;
 
   auto &LI = getAnalysis<LoopInfoWrapperPass>().getLoopInfo();
+  auto &SE = getAnalysis<ScalarEvolutionWrapperPass>().getSE();
+  DistanceCandidates.clear();
+  for (Loop *L : LI.getLoopsInPreorder()) {
+    if (L->getNumBlocks() != 1 || F.hasOptSize() || F.hasOptNone())
+      continue;
+    Value *Step;
+    auto *IV = findCounterIV(L, Step);
+    if (!IV || isa<ConstantInt>(Step) || !IV->hasNUses(2))
+      continue;
+    auto *Body = L->getHeader();
+    // Only form a distance when the store and advance can be scheduled
+    // ahead of the subtraction. Otherwise the two live distances spill.
+    auto *Inc = cast<BinaryOperator>(IV->getIncomingValueForBlock(Body));
+    auto U = IV->user_begin();
+    if (*U == Inc)
+      ++U;
+    auto *GEP = dyn_cast<GetElementPtrInst>(*U);
+    if (!GEP || !GEP->hasOneUse() || GEP->getParent() != Body)
+      continue;
+    auto *Store = dyn_cast<StoreInst>(*GEP->user_begin());
+    if (!Store || !Store->isSimple() || !isa<ConstantInt>(Store->getValueOperand()) ||
+        !Store->getValueOperand()->getType()->isIntegerTy(8))
+      continue;
+    auto *Br = dyn_cast<BranchInst>(Body->getTerminator());
+    if (!Br || !Br->isConditional() || Br->getSuccessor(0) != Body)
+      continue;
+    auto *Cmp = dyn_cast<ICmpInst>(Br->getCondition());
+    if (!Cmp || !Cmp->hasOneUse() || Cmp->getPredicate() != ICmpInst::ICMP_ULT ||
+        Cmp->getOperand(0) != Inc || !Inc->hasNoUnsignedWrap() ||
+        !Inc->hasNUses(2) || !isa<ConstantInt>(Cmp->getOperand(1)) ||
+        !llvm::all_of(*Body, [&](Instruction &I) {
+          return &I == IV || &I == GEP || &I == Store || &I == Inc ||
+                 &I == Cmp || &I == Br || I.isDebugOrPseudoInst();
+        }))
+      continue;
+    Value *Start = IV->getIncomingValueForBlock(L->getLoopPreheader());
+    auto *Limit = cast<ConstantInt>(Cmp->getOperand(1));
+    // An entry guard can test the unscaled index before computing 2*i.
+    Value *Guarded = Start;
+    if (auto *Shift = dyn_cast<BinaryOperator>(Start))
+      if (Shift->getOpcode() == Instruction::Shl &&
+          Shift->getOperand(1) == ConstantInt::get(IV->getType(), 1) &&
+          !Limit->getValue()[0]) {
+        Guarded = Shift->getOperand(0);
+        Limit = ConstantInt::get(Limit->getContext(), Limit->getValue().lshr(1));
+      }
+    if (SE.isLoopEntryGuardedByCond(L, ICmpInst::ICMP_ULT, SE.getSCEV(Guarded),
+                                    SE.getSCEV(Limit)))
+      DistanceCandidates.insert(IV);
+  }
 
   bool Changed = false;
-  // Process innermost loops only (bottom-up order).
+  // Process outer streams before any inner-loop CFG changes.
   for (Loop *L : LI) {
-    SmallVector<Loop *, 4> Worklist;
     for (Loop *Sub : depth_first(L))
-      if (Sub->getSubLoops().empty())
-        Worklist.push_back(Sub);
-    for (Loop *Inner : Worklist)
-      Changed |= processLoop(Inner);
+      Changed |= processLoop(Sub);
   }
   return Changed;
+}
+
+// Replace a counted loop's DCX/MOV/ORA/JNZ with DCR/JNZ on the hot path.
+// The high byte counts groups, including the (possibly partial) first group.
+static bool splitCountdown(Loop *L) {
+  BasicBlock *Body = L->getHeader();
+  if (L->getNumBlocks() != 1 || Body->getParent()->hasOptSize() ||
+      Body->getParent()->hasOptNone())
+    return false;
+  auto *Br = dyn_cast<BranchInst>(Body->getTerminator());
+  if (!Br || !Br->isConditional())
+    return false;
+  auto *Cmp = dyn_cast<ICmpInst>(Br->getCondition());
+  if (!Cmp || !Cmp->hasOneUse() || !Cmp->isEquality() ||
+      !PatternMatch::match(Cmp->getOperand(1), PatternMatch::m_Zero()))
+    return false;
+  unsigned ExitIndex = Cmp->getPredicate() == ICmpInst::ICMP_EQ ? 0 : 1;
+  BasicBlock *Exit = Br->getSuccessor(ExitIndex);
+  if (Exit == Body || Br->getSuccessor(1 - ExitIndex) != Body)
+    return false;
+  auto *Dec = dyn_cast<BinaryOperator>(Cmp->getOperand(0));
+  if (!Dec || !Dec->getType()->isIntegerTy(16) || !Dec->hasNUses(2) ||
+      Dec->getOpcode() != Instruction::Add ||
+      !PatternMatch::match(Dec->getOperand(1), PatternMatch::m_AllOnes()))
+    return false;
+  auto *Count = dyn_cast<PHINode>(Dec->getOperand(0));
+  if (!Count || Count->getParent() != Body || !Count->hasOneUse() ||
+      Count->getIncomingValueForBlock(Body) != Dec)
+    return false;
+  // Avoid introducing a second backedge in multi-stream or arithmetic
+  // loops: the extra live ranges can cost more than the saved test.
+  if (llvm::count_if(Body->phis(),
+                     [](PHINode &PN) { return PN.getType()->isPointerTy(); }) !=
+          1 ||
+      std::distance(Body->begin(), Body->getFirstNonPHI()->getIterator()) != 2)
+    return false;
+  BasicBlock *Pre = L->getLoopPreheader();
+  Value *N = Count->getIncomingValueForBlock(Pre);
+  if (auto *C = dyn_cast<ConstantInt>(N))
+    if (C->getZExtValue() <= 256)
+      return false;
+
+  IRBuilder<> Init(Pre->getTerminator());
+  // Both components must observe the same value even for an undef count.
+  N = Init.CreateFreeze(N);
+  Value *LoInit = Init.CreateTrunc(N, Init.getInt8Ty());
+  Value *Groups = Init.CreateLShr(Init.CreateSub(N, Init.getInt16(1)), 8);
+  Value *HiInit = Init.CreateAdd(Init.CreateTrunc(Groups, Init.getInt8Ty()),
+                                 Init.getInt8(1));
+  IRBuilder<> B(Br);
+  auto *Lo = PHINode::Create(B.getInt8Ty(), 3, "count.lo", Count);
+  Value *LoNext = B.CreateSub(Lo, B.getInt8(1));
+  Br->setCondition(B.CreateICmp(Cmp->getPredicate(), LoNext, B.getInt8(0)));
+  Br->setMetadata(LLVMContext::MD_prof, nullptr);
+  Cmp->eraseFromParent();
+  Count->removeIncomingValue(Body, false);
+  Dec->eraseFromParent();
+  Count->eraseFromParent();
+  Lo->addIncoming(LoInit, Pre);
+  Lo->addIncoming(LoNext, Body);
+  countGroups(Br, Pre, HiInit);
+  return true;
 }
 
 bool V6ClangLoopPointerInduction::processLoop(Loop *L) {
 
   if (!L->getLoopPreheader() || !L->getLoopLatch())
     return false;
+  if (splitCountdown(L))
+    return true;
 
-  int64_t Step;
+  Value *Step;
   PHINode *CounterIV = findCounterIV(L, Step);
   if (!CounterIV)
+    return false;
+
+  // In an outer loop a new pointer competes with all inner live ranges.
+  // Require one address-only index and no other word-sized recurrence.
+  if (!L->getSubLoops().empty() &&
+      (!CounterIV->hasNUses(2) || Step != ConstantInt::get(CounterIV->getType(), 1) ||
+       !llvm::all_of(L->getHeader()->phis(), [&](PHINode &PN) {
+         return &PN == CounterIV || PN.getType()->isIntegerTy(8);
+       })))
     return false;
 
   // Collect GEPs in the loop that use the counter IV.
@@ -323,6 +517,8 @@ bool V6ClangLoopPointerInduction::processLoop(Loop *L) {
 
   if (GEPs.empty())
     return false;
+  if (!L->getSubLoops().empty() && GEPs.front()->getParent() != L->getHeader())
+    return false;
 
   PHINode *FirstPtrPhi = nullptr;
   Value *FirstPtrBase = nullptr;
@@ -330,6 +526,14 @@ bool V6ClangLoopPointerInduction::processLoop(Loop *L) {
 
   for (GetElementPtrInst *GEP : GEPs) {
     Value *Base = GEP->getPointerOperand();
+    // LSR may rematerialize the same byte address in a conditional block.
+    // The header pointer dominates both uses; don't allocate a second pair.
+    if (FirstPtrPhi && Base == FirstPtrBase &&
+        GEP->getResultElementType()->isIntegerTy(8)) {
+      GEP->replaceAllUsesWith(FirstPtrPhi);
+      GEP->eraseFromParent();
+      continue;
+    }
     PHINode *CreatedPhi = nullptr;
     if (convertGEP(L, CounterIV, Step, GEP, CreatedPhi)) {
       Changed = true;

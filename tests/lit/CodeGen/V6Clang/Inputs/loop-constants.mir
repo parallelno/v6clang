@@ -1,0 +1,56 @@
+# The store needs the incoming B before the first pair initialization.
+# CHECK-LABEL: prior:
+# CHECK: [[LOOP:\.LBB[0-9_]+]]:
+# CHECK: MOV M, B
+# CHECK-NEXT: LXI B, 0x2a
+# CHECK: JNZ [[LOOP]]
+#
+# A write to BC on just one backedge invalidates the constant in B.
+# CHECK-LABEL: clobber:
+# CHECK: [[HEAD:\.LBB[0-9_]+]]:
+# CHECK: MVI B, 7
+# CHECK: JNZ [[HEAD]]
+# CHECK: INX B
+# CHECK: JNZ [[HEAD]]
+--- |
+  define i16 @prior() { ret i16 0 }
+  define i16 @clobber() { ret i16 0 }
+...
+---
+name: prior
+tracksRegLiveness: true
+body: |
+  bb.0:
+    $bc = LXI 7
+    $hl = LXI 0
+  bb.1:
+    liveins: $bc, $hl
+    MOVMr $b, implicit $hl
+    $bc = LXI 42
+    DAD $bc, implicit-def $hl, implicit-def $flags, implicit $hl
+    JNZ %bb.1, implicit $flags
+  bb.2:
+    liveins: $hl
+    RET implicit $hl, implicit-def $sp, implicit $sp
+...
+---
+name: clobber
+tracksRegLiveness: true
+body: |
+  bb.0:
+    $c = MVIr 1
+    $hl = LXI 0
+  bb.1:
+    liveins: $c, $hl
+    $b = MVIr 7
+    DAD $bc, implicit-def $hl, implicit-def $flags, implicit $hl
+    JNZ %bb.1, implicit $flags
+  bb.2:
+    liveins: $bc, $hl
+    $bc = INX $bc
+    $l = INRr $l, implicit-def $flags
+    JNZ %bb.1, implicit $flags
+  bb.3:
+    liveins: $hl
+    RET implicit $hl, implicit-def $sp, implicit $sp
+...

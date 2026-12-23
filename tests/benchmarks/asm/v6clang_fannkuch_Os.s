@@ -294,7 +294,7 @@ main:                                   ; @main
 	.comm	count,7,1
 	.local	perm                            ; @perm
 	.comm	perm,7,1
-	.local	__v6clang_a.main                    ; @__v6clang_a.main
+	.local	__v6clang_a.main                ; @__v6clang_a.main
 	.comm	__v6clang_a.main,1,1
 	.addrsig
 	.addrsig_sym __mulqi3

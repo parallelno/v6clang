@@ -1,0 +1,38 @@
+# A clobber between a killed spill and its reload must block forwarding.
+--- |
+  define i8 @gap() { ret i8 0 }
+  define i8 @clobber() { ret i8 0 }
+...
+# CHECK-LABEL: name: gap
+# CHECK: V6CLANG_SPILL8 $b
+# CHECK: $c = MOVrr
+# CHECK-NEXT: $a = MOVrr $b
+---
+name: gap
+tracksRegLiveness: true
+stack:
+  - { id: 0, type: spill-slot, size: 1, alignment: 1 }
+body: |
+  bb.0:
+    liveins: $b, $d
+    V6CLANG_SPILL8 killed $b, %stack.0, implicit-def $flags
+    $c = MOVrr $d
+    $a = V6CLANG_RELOAD8 %stack.0, implicit-def $flags
+    RET implicit $a, implicit $c, implicit-def $sp, implicit $sp
+...
+# CHECK-LABEL: name: clobber
+# CHECK: $b = MOVrr
+# CHECK-NEXT: $a = V6CLANG_RELOAD8
+---
+name: clobber
+tracksRegLiveness: true
+stack:
+  - { id: 0, type: spill-slot, size: 1, alignment: 1 }
+body: |
+  bb.0:
+    liveins: $b, $d
+    V6CLANG_SPILL8 killed $b, %stack.0, implicit-def $flags
+    $b = MOVrr $d
+    $a = V6CLANG_RELOAD8 %stack.0, implicit-def $flags
+    RET implicit $a, implicit $b, implicit-def $sp, implicit $sp
+...

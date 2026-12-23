@@ -82,6 +82,11 @@ single-translation-unit, statically linked binaries.
 
 ## When It Does Not Help
 
+For `naked` functions, including the assembly arithmetic helpers, the
+backend marks all general-purpose registers and flags as clobbered.
+IPRA cannot infer physical register writes from the assembly text.
+Callers must preserve live values such as array pointers across these calls.
+
 IPRA has limited or no effect for:
 
 - external library calls whose bodies are unavailable

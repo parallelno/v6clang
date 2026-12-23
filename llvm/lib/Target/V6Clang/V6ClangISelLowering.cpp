@@ -254,6 +254,7 @@ const char *V6ClangTargetLowering::getTargetNodeName(unsigned Opcode) const {
   case V6ClangISD::BR_CC16:   return "V6ClangISD::BR_CC16";
   case V6ClangISD::SEXT:      return "V6ClangISD::SEXT";
   case V6ClangISD::NEG8:      return "V6ClangISD::NEG8";
+  case V6ClangISD::MUL8_SHIFT_ADD: return "V6ClangISD::MUL8_SHIFT_ADD";
   case V6ClangISD::SHL16_DAD:   return "V6ClangISD::SHL16_DAD";
   case V6ClangISD::SHL16_BYTE:  return "V6ClangISD::SHL16_BYTE";
   case V6ClangISD::SHL16_RAM_HI:return "V6ClangISD::SHL16_RAM_HI";
@@ -377,6 +378,23 @@ SDValue V6ClangTargetLowering::PerformDAGCombine(SDNode *N,
     break;
 
   case ISD::MUL:
+    // A few doublings and an add beat an 8/16-round runtime multiply.
+    // Use target nodes so the combiner cannot refold to MUL.
+    if (N->getValueType(0) == MVT::i8 || N->getValueType(0) == MVT::i16) {
+      if (auto *C = dyn_cast<ConstantSDNode>(N->getOperand(1))) {
+        uint64_t K = C->getZExtValue();
+        if (K > 2 && K <= 17 && isPowerOf2_64(K - 1)) {
+          SDLoc DL(N);
+          SDValue X = N->getOperand(0);
+          SDValue Count = DAG.getTargetConstant(Log2_64(K - 1), DL, MVT::i8);
+          if (X.getValueType() == MVT::i8)
+            return DAG.getNode(V6ClangISD::MUL8_SHIFT_ADD, DL, MVT::i8, X, Count);
+          SDValue Shift = DAG.getNode(V6ClangISD::SHL16_DAD, DL, MVT::i16,
+                                      X, Count);
+          return DAG.getNode(ISD::ADD, DL, MVT::i16, Shift, X);
+        }
+      }
+    }
     // Re-canonicalize i16 MUL so the operand sourced from the first-arg
     // register (HL) is always LHS.  The generic DAG combiner may swap
     // operands for canonical form; on V6CLANG that forces a HL↔DE register-swap
@@ -664,7 +682,14 @@ SDValue V6ClangTargetLowering::LowerBR_CC(SDValue Op, SelectionDAG &DAG) const {
         LHS = Lowered;
       }
     }
-    if (isFlagArith(LHS.getOpcode())) {
+    // A widened result can feed DAD before this branch (for example an
+    // indexed store). FLAGS cannot be spilled across the address calculation.
+    bool Widens = llvm::any_of(LHS.getNode()->uses(), [](SDNode *User) {
+      unsigned Opc = User->getOpcode();
+      return Opc == ISD::BUILD_PAIR || Opc == ISD::ZERO_EXTEND ||
+             Opc == ISD::SIGN_EXTEND || Opc == ISD::ANY_EXTEND;
+    });
+    if (isFlagArith(LHS.getOpcode()) && !Widens) {
       SDValue Flags = LHS.getValue(1);
       SDValue CCVal = DAG.getConstant(V6ClangC, DL, MVT::i8);
       return DAG.getNode(V6ClangISD::BRCOND, DL, MVT::Other,

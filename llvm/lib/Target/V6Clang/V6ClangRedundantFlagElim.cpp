@@ -263,6 +263,40 @@ bool V6ClangRedundantFlagElim::runOnMachineFunction(MachineFunction &MF) {
   bool Changed = false;
 
   for (MachineBasicBlock &MBB : MF) {
+    // ADD A puts the original sign bit into carry. Reuse it instead of
+    // restoring the sign flags with INR/DCR on a saved copy.
+    const auto *TII = MF.getSubtarget().getInstrInfo();
+    const auto *TRI = MF.getSubtarget().getRegisterInfo();
+    auto Jump = MBB.getFirstTerminator();
+    if (Jump != MBB.end() &&
+        (Jump->getOpcode() == V6Clang::JP || Jump->getOpcode() == V6Clang::JM) &&
+        std::distance(MBB.begin(), Jump) >= 4 &&
+        isBridgeDead(V6Clang::FLAGS, Jump, MBB)) {
+      auto Dec = std::prev(Jump);
+      auto Inc = std::prev(Dec);
+      auto Add = std::prev(Inc);
+      auto Copy = std::prev(Add);
+      Register Saved = getMOVrADest(*Copy);
+      if (Saved && Add->getOpcode() == V6Clang::ADDr &&
+          Add->getOperand(2).getReg() == V6Clang::A &&
+          Inc->getOpcode() == V6Clang::INRr && Inc->getOperand(0).getReg() == Saved &&
+          Dec->getOpcode() == V6Clang::DCRr && Dec->getOperand(0).getReg() == Saved &&
+          !Copy->getPreInstrSymbol() && !Inc->getPreInstrSymbol() &&
+          !Dec->getPreInstrSymbol()) {
+        Jump->setDesc(TII->get(Jump->getOpcode() == V6Clang::JP
+                                  ? V6Clang::JNC : V6Clang::JC));
+        Add->clearRegisterDeads(V6Clang::FLAGS);
+        Dec->eraseFromParent();
+        Inc->eraseFromParent();
+        if (llvm::none_of(MBB.successors(), [&](MachineBasicBlock *Succ) {
+              return llvm::any_of(Succ->liveins(), [&](const auto &LI) {
+                return TRI->regsOverlap(Saved, LI.PhysReg);
+              });
+            }) && isBridgeDead(Saved, Jump, MBB))
+          Copy->eraseFromParent();
+        Changed = true;
+      }
+    }
     bool ZFlagValid = false;
     // O91: registers known to hold A's value from the last ALU op.
     SmallSet<Register, 4> AValueRegs;

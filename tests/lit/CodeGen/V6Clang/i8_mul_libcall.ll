@@ -22,3 +22,25 @@ define i16 @i8_mul_widen(i8 %a, i8 %b) {
   %r = mul i16 %za, %zb
   ret i16 %r
 }
+
+define i8 @scale_byte(i8 %x) {
+; CHECK-LABEL: scale_byte:
+; CHECK: MOV [[SRC:[BCDEHL]]], A
+; CHECK-NEXT: ADD A
+; CHECK-NEXT: ADD A
+; CHECK-NEXT: ADD [[SRC]]
+; CHECK-NEXT: RET
+  %r = mul i8 %x, 5
+  ret i8 %r
+}
+
+define i16 @scale_word(i16 %x) {
+; CHECK-LABEL: scale_word:
+; CHECK-NOT: __mulhi3
+; CHECK: DAD H
+; CHECK-NEXT: DAD H
+; CHECK: DAD D
+; CHECK: RET
+  %r = mul i16 %x, 5
+  ret i16 %r
+}

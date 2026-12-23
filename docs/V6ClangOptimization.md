@@ -157,10 +157,81 @@ For most code, leave the defaults alone.
 
 1. **IR-level** (in `addIRPasses()`): V6ClangLoopPointerInduction → V6ClangTypeNarrowing
 2. **Post-register allocation** (in `addPostRegAlloc()`): V6ClangStaticStackAlloc
-3. **Pre-register allocation** (in `addPreRegAlloc()`): V6ClangDeadPhiConst
-4. **Pre-emit** (in `addPreEmitPass()`): V6ClangAccumulatorPlanning → V6ClangLoadImmCombine → V6ClangPeephole → V6ClangLoadStoreOpt → V6ClangXchgOpt → V6ClangBranchOpt → V6ClangZeroTestOpt → V6ClangRegValueForwarding → V6ClangRedundantFlagElim → V6ClangSPTrickOpt
+3. **Pre-register allocation** (in `addPreRegAlloc()`): V6ClangAccumulatorPlanning → DeadMachineInstructionElim → V6ClangDeadPhiConst → V6ClangConstantSinking
+4. **Pre-emit** (in `addPreEmitPass()`): V6ClangPeephole → V6ClangLoadImmCombine → V6ClangLoadStoreOpt → V6ClangXchgOpt → V6ClangBranchOpt → V6ClangZeroTestOpt → V6ClangRegValueForwarding → V6ClangRedundantFlagElim → V6ClangSPTrickOpt
 
 ## Pass Descriptions
+
+### Loop addresses and byte arithmetic
+
+`V6ClangLoopPointerInduction` looks for a pointer-width counter, skipping
+byte recurrences that LLVM may place first. For byte arrays it can replace
+base-plus-index addressing with a running pointer. Identical byte addresses
+in different blocks share a pointer. An outer loop can also use a pointer
+when its index serves only one unit-stride stream and other recurrences
+are bytes. A wrapping byte starting at zero with an odd increment visits
+every byte once per 256 iterations. Its zero flag can terminate a page;
+eligible multi-page loops decrement a page counter only at wraparound.
+The increment must not have no-wrap flags. A single stream without a word reduction can instead
+use an independent byte countdown for 256 trips. For single-pointer loops
+counting down from a runtime word, the low byte counts iterations and the
+high byte counts groups, including the first partial group. The original
+entry guard still decides whether to run the loop.
+
+Pointer induction accepts nonzero starts and loop-invariant variable
+strides. For a variable stride it requires a single original recurrence,
+and keeps ordered comparisons on the index to preserve wrap semantics.
+Register allocation prefers HL for indirect accumulator arithmetic so a
+second pointer can use BC or DE for `LDAX`.
+When two running sums share a stride, the allocator can prefer BC for
+that stride so both sums can use `DAD B`. For a loop-ending BC addition
+with HL live, speed builds can instead use a byte carry chain to avoid
+saving HL. An unsigned comparison implemented as `0xNNff - reg` needs
+only the high-byte comparison, since the low byte cannot borrow.
+
+`V6ClangTypeNarrowing` recognizes multiply-add recurrences where both the
+input and the result are masked to eight bits. It keeps the recurrence
+in a byte and widens only for word uses. When a byte also feeds address
+arithmetic the branch must not keep its flags live across `DAD`. Immediate
+stores through BC check both halves of each candidate scratch pair before
+overwriting it.
+
+After allocation, a single immediate byte store through HL followed by a
+unit increment and an equality-based endpoint test can be unrolled 8 or
+4 times. The start and end must be offsets of the same global, separated
+by at least 64 bytes and divisible by the factor. This avoids DAG merging
+the stores into words. Size optimization, explicit unroll controls and
+volatile or atomic stores inhibit this expansion. A free byte register
+can hold the fill value across all iterations, replacing repeated `MVI M`
+instructions with `MOV M,r`.
+
+Short arithmetic streams can also be duplicated after allocation. A single
+ordinary byte store or memory XOR through HL must have a private byte
+countdown initialized in the preheader (zero means 256 trips). The trip
+count must be at least 32 and divisible by four for short bodies or two for
+longer ones. Only the final copy decrements the counter. The same size,
+memory and unroll controls apply.
+
+For single-block byte marking loops, the remaining distance is the last
+valid index minus the current index. LLVM's Scalar Evolution analysis must
+prove that the first index is in range, and the unsigned index addition
+must not wrap. Subtracting the variable stride then produces a borrow
+exactly when the next index would reach or exceed the exclusive limit.
+Allocation hints favor HL for the store and BC for the shared stride,
+leaving DE available for the distance.
+
+Spill forwarding can keep a killed source alive across independent
+instructions until a matching reload, and discard an unchanged repeat
+spill even on its last use. The late flag pass can use carry after
+`ADD A` to branch on the original sign bit, replacing a saved-byte
+`INR`/`DCR` sign test when the resulting flags are dead.
+
+The backend keeps byte wrap tests as arithmetic and comparisons rather
+than forming an overflow intrinsic, allowing `INR` followed by `JNZ`.
+Adding 256 to a register pair can use `INR` on its high byte. Unlike
+`INX`, this instruction changes flags. Byte and word multiplies by
+3, 5, 9 and 17 use doublings and one addition instead of runtime calls.
+For byte multiplies, the original value stays outside A until the last add.
 
 ### V6ClangZeroTestOpt
 
@@ -234,10 +305,18 @@ After:  MVI B, 5         ; 2 bytes
 
 ### V6ClangAccumulatorPlanning
 
-**Purpose:** *(Superseded by V6ClangRegValueForwarding / O92.)* Historically removed
-redundant accumulator moves within a single basic block. Its
-redundant-move-elimination logic was folded into the unified cross-BB
-value-forwarding pass; the pass is now a no-op placeholder kept in the pipeline.
+**Purpose:** Before allocation, recognize a byte doubled in A, stored with
+`STA`, and then tested for its original sign. `STA` preserves carry, so
+`JC` or `JNC` can consume the original sign bit directly. This avoids
+keeping the original byte alive across the accumulator write. Redundant
+physical moves are still handled by `V6ClangRegValueForwarding`.
+
+In distance loops the pass schedules the subtraction after independent
+stores and pointer updates so `JNC` can read the borrow directly. For dense
+records it orders up to four ordinary, non-overlapping fields by offset
+and advances one pointer through them. A zero-extended word becomes a low
+byte followed by a zero byte. The pointer step must equal the record size.
+Dead machine instruction elimination removes unused address calculations.
 
 **Toggle:** `-v6clang-disable-acc-planning`
 
@@ -246,6 +325,13 @@ value-forwarding pass; the pass is now a no-op placeholder kept in the pipeline.
 ### V6ClangRegValueForwarding (O92)
 
 **Purpose:** Unified cross-basic-block physical-register value forwarding.
+
+Within a block, the pass also tracks when A equals a private spill byte
+stored in a patched instruction's immediate operand. It retains the labeled
+instruction itself and removes redundant reads and writes of that same
+byte. Changes to A, possible aliasing stores, calls and inline assembly
+invalidate the association. Ordinary memory accesses are not candidates.
+
 A post-RA dataflow pass that tracks, per register, which register or constant
 value it currently holds, and propagates that lattice across every CFG edge —
 including loop back-edges — to a fixpoint. Any `MOV r, s` or `MVI r, imm` whose
@@ -253,6 +339,15 @@ result the lattice already proves is live in `r` on entry is erased. This
 subsumes the older intra-block-only removers in `V6ClangAccumulatorPlanning`
 (A-specific) and `V6ClangPeephole` (adjacent duplicate MOVs) with a single
 register-agnostic, cross-block analysis.
+
+After forwarding, the pass moves invariant `MVI` and `LXI` constants from
+the loop header to its preheader (the block that enters the loop once).
+This recovers constants that register allocation recreated inside the loop.
+The header must not read the destination before the load, and no other
+instruction on any loop path may write the register or an overlapping
+register. Calls, inline assembly, patched immediates and symbolic addresses
+are excluded. For example, `MVI B, 0` can zero-extend every byte loaded into
+C for `DAD B` without reloading B on either backedge.
 
 **Pattern:**
 ```
@@ -533,6 +628,10 @@ After:  DI              ; disable interrupts (SP is unsafe)
 ### V6ClangTypeNarrowing
 
 **Purpose:** IR-level pass that narrows provably-bounded `i16` operations to `i8`. The 8080's native word is 8 bits; 16-bit operations expand to multi-instruction sequences. Narrowing saves significant code size and cycles.
+
+For additive recurrences used by stores, Scalar Evolution can prove that
+all stored values fit in a byte even for non-unit strides. An increment
+used outside the recurrence must also fit. Word stores retain both bytes.
 
 **Patterns detected:**
 - Loop induction variables with constant bounds fitting in 8 bits

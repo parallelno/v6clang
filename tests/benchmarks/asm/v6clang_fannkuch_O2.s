@@ -27,34 +27,26 @@ main:                                   ; @main
 	;--- V6CLANG_BRCOND ---
 	JNZ	.LBB15_2
 .LBB15_3:
+	LXI	B, count-1
 	XRA	A
 	;--- V6CLANG_SPILL8 ---
-	STA	.LLo61_3+1
-	MOV	H, E
-	;--- V6CLANG_SPILL8 ---
-	MOV	A, H
-	STA	.LLo61_5+1
+	STA	.LLo61_4+1
+	MOV	A, E
 	;--- V6CLANG_SPILL8 ---
 	STA	.LLo61_6+1
 .LBB15_4:                               ; =>This Loop Header: Depth=1
-                                        ;     Child Loop BB15_8 Depth 2
+                                        ;     Child Loop BB15_6 Depth 2
+                                        ;     Child Loop BB15_9 Depth 2
                                         ;     Child Loop BB15_11 Depth 2
-                                        ;     Child Loop BB15_13 Depth 2
-                                        ;       Child Loop BB15_14 Depth 3
-                                        ;     Child Loop BB15_21 Depth 2
-                                        ;       Child Loop BB15_23 Depth 3
-	;--- V6CLANG_RELOAD8 ---
-	LDA	.LLo61_5+1
+                                        ;       Child Loop BB15_12 Depth 3
+                                        ;     Child Loop BB15_20 Depth 2
+                                        ;       Child Loop BB15_22 Depth 3
 	CPI	1
-	;--- V6CLANG_BRCOND ---
-	JZ	.LBB15_6
-; %bb.7:                                ;   in Loop: Header=BB15_4 Depth=1
-	LXI	B, count-1
-	;--- V6CLANG_RELOAD8 ---
-	LDA	.LLo61_5+1
-.LBB15_8:                               ;   Parent Loop BB15_4 Depth=1
-                                        ; =>  This Inner Loop Header: Depth=2
 	MVI	L, 0
+	;--- V6CLANG_BRCOND ---
+	JZ	.LBB15_5
+.LBB15_6:                               ;   Parent Loop BB15_4 Depth=1
+                                        ; =>  This Inner Loop Header: Depth=2
 	;--- V6CLANG_BUILD_PAIR ---
 	;--- V6CLANG_DAD ---
 	PUSH	H
@@ -68,23 +60,20 @@ main:                                   ; @main
 	DCR	A
 	CPI	1
 	;--- V6CLANG_BRCOND ---
-	JNZ	.LBB15_8
-; %bb.5:                                ;   in Loop: Header=BB15_4 Depth=1
-	MVI	A, 1
-	;--- V6CLANG_SPILL8 ---
-	STA	.LLo61_5+1
-.LBB15_6:                               ;   in Loop: Header=BB15_4 Depth=1
+	JNZ	.LBB15_6
+.LBB15_5:                               ;   in Loop: Header=BB15_4 Depth=1
+	;--- V6CLANG_RELOAD8 ---
+	LDA	.LLo61_6+1
 	;--- V6CLANG_CMP8_ZERO ---
-	XRA	A
-	CMP	H
+	ORA	A
 	;--- V6CLANG_BRCOND ---
-	JZ	.LBB15_9
-; %bb.10:                               ;   in Loop: Header=BB15_4 Depth=1
+	JZ	.LBB15_7
+; %bb.8:                                ;   in Loop: Header=BB15_4 Depth=1
 	LXI	B, perm1
 	LXI	D, perm
 	;--- V6CLANG_RELOAD8 ---
 	LDA	.LLo61_6+1
-.LBB15_11:                              ;   Parent Loop BB15_4 Depth=1
+.LBB15_9:                               ;   Parent Loop BB15_4 Depth=1
                                         ; =>  This Inner Loop Header: Depth=2
 	;--- V6CLANG_LOAD8_P ---
 	MOV	L, A
@@ -101,38 +90,38 @@ main:                                   ; @main
 	INX	B
 	DCR	A
 	;--- V6CLANG_BRCOND ---
-	JNZ	.LBB15_11
-.LBB15_9:                               ;   in Loop: Header=BB15_4 Depth=1
+	JNZ	.LBB15_9
+.LBB15_7:                               ;   in Loop: Header=BB15_4 Depth=1
 	LDA	perm
 	;--- V6CLANG_CMP8_ZERO ---
 	ORA	A
 	;--- V6CLANG_BRCOND ---
-	JZ	.LBB15_16
-; %bb.12:                               ;   in Loop: Header=BB15_4 Depth=1
+	JZ	.LBB15_14
+; %bb.10:                               ;   in Loop: Header=BB15_4 Depth=1
 	MVI	H, 0
 	MOV	E, H
-.LBB15_13:                              ;   Parent Loop BB15_4 Depth=1
+.LBB15_11:                              ;   Parent Loop BB15_4 Depth=1
                                         ; =>  This Loop Header: Depth=2
-                                        ;       Child Loop BB15_14 Depth 3
+                                        ;       Child Loop BB15_12 Depth 3
 	;--- V6CLANG_SPILL8 ---
 	MOV	B, A
 	MOV	A, H
-	STA	.LLo61_8+1
+	STA	.LLo61_3+1
 	MOV	D, B
 	LXI	B, perm
 	MVI	L, 1
 	;--- V6CLANG_SPILL8 ---
 	MOV	A, L
-	STA	.LLo61_2+1
+	STA	.LLo61_1+1
 	MOV	H, D
-.LBB15_14:                              ;   Parent Loop BB15_4 Depth=1
-                                        ;     Parent Loop BB15_13 Depth=2
+.LBB15_12:                              ;   Parent Loop BB15_4 Depth=1
+                                        ;     Parent Loop BB15_11 Depth=2
                                         ; =>    This Inner Loop Header: Depth=3
 	;--- V6CLANG_SPILL16 ---
 	PUSH	H
 	MOV	L, C
 	MOV	H, B
-	SHLD	.LLo61_1+1
+	SHLD	.LLo61_0+1
 	POP	H
 	;--- V6CLANG_BUILD_PAIR ---
 	MOV	D, E
@@ -145,7 +134,7 @@ main:                                   ; @main
 	XCHG
 	POP	H
 	;--- V6CLANG_RELOAD16 ---
-.LLo61_1:
+.LLo61_0:
 	LXI	B, 0
 	;--- V6CLANG_LOAD8_P ---
 	XCHG
@@ -154,20 +143,20 @@ main:                                   ; @main
 	;--- V6CLANG_SPILL8 ---
 	PUSH	PSW
 	MOV	A, L
-	STA	.LLo61_4+1
+	STA	.LLo61_2+1
 	;--- V6CLANG_LOAD8_P ---
 	LDAX	B
 	;--- V6CLANG_SPILL8 ---
-	STA	.LLo61_7+1
+	STA	.LLo61_5+1
 	;--- V6CLANG_RELOAD8 ---
-.LLo61_4:
+.LLo61_2:
 	MVI	L, 0
 	;--- V6CLANG_STORE8_P ---
 	MOV	A, L
 	STAX	B
 	POP	PSW
 	;--- V6CLANG_RELOAD8 ---
-.LLo61_7:
+.LLo61_5:
 	MVI	L, 0
 	;--- V6CLANG_STORE8_P ---
 	XCHG
@@ -178,7 +167,7 @@ main:                                   ; @main
 	MOV	D, A
 	INR	D
 	;--- V6CLANG_RELOAD8 ---
-.LLo61_2:
+.LLo61_1:
 	MVI	A, 0
 	CMP	H
 	;--- V6CLANG_INX16 ---
@@ -186,116 +175,116 @@ main:                                   ; @main
 	MOV	A, D
 	;--- V6CLANG_SPILL8 ---
 	PUSH	H
-	LXI	H, .LLo61_2+1
+	LXI	H, .LLo61_1+1
 	MOV	M, D
 	POP	H
 	;--- V6CLANG_BRCOND ---
-	JC	.LBB15_14
-; %bb.15:                               ;   in Loop: Header=BB15_13 Depth=2
+	JC	.LBB15_12
+; %bb.13:                               ;   in Loop: Header=BB15_11 Depth=2
 	;--- V6CLANG_RELOAD8 ---
-.LLo61_8:
+.LLo61_3:
 	MVI	H, 0
 	INR	H
 	LDA	perm
 	;--- V6CLANG_CMP8_ZERO ---
 	ORA	A
 	;--- V6CLANG_BRCOND ---
-	JNZ	.LBB15_13
-	JMP	.LBB15_17
-.LBB15_16:                              ;   in Loop: Header=BB15_4 Depth=1
+	JNZ	.LBB15_11
+	JMP	.LBB15_15
+.LBB15_14:                              ;   in Loop: Header=BB15_4 Depth=1
 	MVI	H, 0
 	MOV	E, H
-.LBB15_17:                              ;   in Loop: Header=BB15_4 Depth=1
+.LBB15_15:                              ;   in Loop: Header=BB15_4 Depth=1
 	;--- V6CLANG_RELOAD8 ---
-.LLo61_3:
+.LLo61_4:
 	MVI	A, 0
 	CMP	H
-	JNC	.LBB15_19
-; %bb.18:                               ;   in Loop: Header=BB15_4 Depth=1
+	JNC	.LBB15_17
+; %bb.16:                               ;   in Loop: Header=BB15_4 Depth=1
 	;--- V6CLANG_SPILL8 ---
 	MOV	A, H
-	STA	.LLo61_3+1
-.LBB15_19:                              ;   in Loop: Header=BB15_4 Depth=1
+	STA	.LLo61_4+1
+.LBB15_17:                              ;   in Loop: Header=BB15_4 Depth=1
 	;--- V6CLANG_RELOAD8 ---
 	LDA	.LLo61_6+1
 	CPI	1
-	;--- V6CLANG_RELOAD8 ---
-	LDA	.LLo61_5+1
 	;--- V6CLANG_BRCOND ---
-	JZ	.LBB15_20
-.LBB15_21:                              ;   Parent Loop BB15_4 Depth=1
+	JZ	.LBB15_18
+; %bb.19:                               ;   in Loop: Header=BB15_4 Depth=1
+	MVI	A, 1
+.LBB15_20:                              ;   Parent Loop BB15_4 Depth=1
                                         ; =>  This Loop Header: Depth=2
-                                        ;       Child Loop BB15_23 Depth 3
+                                        ;       Child Loop BB15_22 Depth 3
 	;--- V6CLANG_BUILD_PAIR ---
 	MOV	H, E
 	MOV	L, A
 	;--- V6CLANG_SPILL16 ---
 	SHLD	.LLo61_0+1
 	;--- V6CLANG_SPILL8 ---
-	STA	.LLo61_5+1
+	STA	.LLo61_1+1
 	;--- V6CLANG_CMP8_ZERO ---
 	ORA	A
 	LDA	perm1
+	;--- V6CLANG_SPILL8 ---
+	STA	.LLo61_2+1
 	;--- V6CLANG_BRCOND ---
-	JZ	.LBB15_24
-; %bb.22:                               ;   in Loop: Header=BB15_21 Depth=2
+	JZ	.LBB15_23
+; %bb.21:                               ;   in Loop: Header=BB15_20 Depth=2
 	LXI	B, perm1
 	;--- V6CLANG_RELOAD8 ---
-.LLo61_5:
-	MVI	H, 0
+	LXI	H, .LLo61_1+1
+	MOV	H, M
 	LXI	D, perm1
-.LBB15_23:                              ;   Parent Loop BB15_4 Depth=1
-                                        ;     Parent Loop BB15_21 Depth=2
+.LBB15_22:                              ;   Parent Loop BB15_4 Depth=1
+                                        ;     Parent Loop BB15_20 Depth=2
                                         ; =>    This Inner Loop Header: Depth=3
 	;--- V6CLANG_INX16 ---
 	INX	D
 	;--- V6CLANG_LOAD8_P ---
-	XCHG
-	MOV	E, M
-	XCHG
+	LDAX	D
 	;--- V6CLANG_STORE8_P ---
-	PUSH	PSW
-	MOV	A, L
 	STAX	B
-	POP	PSW
 	DCR	H
 	MOV	B, D
 	MOV	C, E
 	;--- V6CLANG_BRCOND ---
-	JNZ	.LBB15_23
-.LBB15_24:                              ;   in Loop: Header=BB15_21 Depth=2
+	JNZ	.LBB15_22
+.LBB15_23:                              ;   in Loop: Header=BB15_20 Depth=2
 	LXI	H, perm1
 	;--- V6CLANG_RELOAD16 ---
-.LLo61_0:
-	LXI	D, 0
+	XCHG
+	LHLD	.LLo61_0+1
+	XCHG
 	;--- V6CLANG_DAD ---
 	DAD	D
+	;--- V6CLANG_RELOAD8 ---
+	LDA	.LLo61_2+1
 	;--- V6CLANG_STORE8_P ---
 	MOV	M, A
 	LXI	H, count
 	;--- V6CLANG_DAD ---
 	DAD	D
 	;--- V6CLANG_LOAD8_P ---
-	MOV	A, M
-	DCR	A
+	MOV	E, M
+	DCR	E
 	;--- V6CLANG_STORE8_P ---
-	MOV	M, A
+	MOV	M, E
+	LXI	B, count-1
 	;--- V6CLANG_RELOAD8 ---
-.LLo61_6:
-	MVI	H, 0
-	MVI	E, 0
+	LDA	.LLo61_1+1
 	;--- V6CLANG_BRCOND ---
 	JNZ	.LBB15_4
-; %bb.25:                               ;   in Loop: Header=BB15_21 Depth=2
-	;--- V6CLANG_RELOAD8 ---
-	LDA	.LLo61_5+1
+; %bb.24:                               ;   in Loop: Header=BB15_20 Depth=2
 	INR	A
-	CMP	H
-	;--- V6CLANG_BRCOND ---
-	JNZ	.LBB15_21
-.LBB15_20:
 	;--- V6CLANG_RELOAD8 ---
-	LDA	.LLo61_3+1
+.LLo61_6:
+	CPI	0
+	MVI	E, 0
+	;--- V6CLANG_BRCOND ---
+	JNZ	.LBB15_20
+.LBB15_18:
+	;--- V6CLANG_RELOAD8 ---
+	LDA	.LLo61_4+1
 	OUT	0xed
 	HLT
                                         ; -- End function
@@ -305,7 +294,7 @@ main:                                   ; @main
 	.comm	count,7,1
 	.local	perm                            ; @perm
 	.comm	perm,7,1
-	.local	__v6clang_a.main                    ; @__v6clang_a.main
+	.local	__v6clang_a.main                ; @__v6clang_a.main
 	.comm	__v6clang_a.main,1,1
 	.addrsig
 	.addrsig_sym __mulqi3

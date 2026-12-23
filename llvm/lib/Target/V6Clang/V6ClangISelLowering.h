@@ -28,6 +28,7 @@ enum NodeType : unsigned {
   BR_CC16,    // Fused 16-bit compare + conditional branch.
   SEXT,       // Sign-extend i8 to i16 (pseudo, expands to RLC+SBB).
   NEG8,       // Result-only i8 negate from canonical sub 0, x.
+  MUL8_SHIFT_ADD, // x * (2^n + 1), keeping x outside the accumulator.
   SHL16_DAD,      // Logical left shift i16 via repeated DAD H.
   SHL16_BYTE,     // Logical left shift i16 by 8 via byte-lane move.
   SHL16_RAM_HI,   // Logical left shift i16 via A-domain byte specialization.
@@ -103,6 +104,13 @@ public:
 
   EVT getSetCCResultType(const DataLayout &DL, LLVMContext &C,
                          EVT VT) const override;
+
+  bool shouldFormOverflowOp(unsigned Opcode, EVT VT, bool MathUsed) const override {
+    // Keep byte wrap tests as ADD + compare: INR provides Z directly,
+    // whereas an overflow intrinsic materializes a boolean in a diamond.
+    return VT != MVT::i8 &&
+           TargetLowering::shouldFormOverflowOp(Opcode, VT, MathUsed);
+  }
 
   /// i8080 has no barrel shifter; multi-bit shifts are still expensive even
   /// with the strategy-specific post-RA families. Suppress

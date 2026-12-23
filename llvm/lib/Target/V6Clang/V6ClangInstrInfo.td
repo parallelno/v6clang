@@ -129,6 +129,8 @@ def V6Clangsext    : SDNode<"V6ClangISD::SEXT", SDT_V6ClangSext>;
 def SDT_V6ClangNeg8 : SDTypeProfile<1, 1, [SDTCisVT<0, i8>, SDTCisVT<1, i8>]>;
 def V6Clangneg8     : SDNode<"V6ClangISD::NEG8", SDT_V6ClangNeg8>;
 
+def V6Clangmul8_shift_add : SDNode<"V6ClangISD::MUL8_SHIFT_ADD", SDTIntBinOp>;
+
 // Strategy-specific constant i16 shift SDNodes.
 def SDT_V6ClangShift16 : SDTypeProfile<1, 2, [SDTCisVT<0, i16>,
                                             SDTCisVT<1, i16>,
@@ -866,6 +868,18 @@ def V6CLANG_DAD : V6ClangPseudo<(outs GR16:$dst), (ins GR16:$lhs, GR16All:$rp),
     [(set i16:$dst, (V6Clangdad i16:$lhs, i16:$rp))]> {
   let isCommutable = 1;
 }
+
+// Keep the original byte live outside A throughout the doubling chain.
+let Defs = [A, FLAGS] in
+def V6CLANG_MUL8_SHIFT_ADD : V6ClangPseudo<(outs GR8:$dst),
+    (ins GR8NoA:$src, i8imm:$count), "# MUL8_SHIFT_ADD $dst, $src, $count",
+    [(set i8:$dst, (V6Clangmul8_shift_add i8:$src, (i8 timm:$count)))]>;
+
+// A page stride changes only the high byte. Unlike INX, INR sets flags.
+let Defs = [FLAGS], Constraints = "$dst = $src" in
+def V6CLANG_INC_PAGE : V6ClangPseudo<(outs GR16:$dst), (ins GR16:$src),
+    "# INC_PAGE $dst, $src",
+    [(set i16:$dst, (add i16:$src, 256))]>;
 
 // V6CLANG_INX16: rp += count (1..3) via N copies of INX rp.
 // No register pair needed for the constant — count is an immediate.

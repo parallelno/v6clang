@@ -6,6 +6,7 @@
 
 @src = dso_local global [100 x i8] zeroinitializer, align 1
 @dst = dso_local global [100 x i8] zeroinitializer, align 1
+@page = dso_local global [256 x i8] zeroinitializer, align 1
 
 ; CHECK-LABEL: copy_loop:
 ; The src pointer should be loaded into DE and kept in a register.
@@ -68,6 +69,52 @@ loop:
   %done = icmp eq i16 %lsr.next, 16
   br i1 %done, label %exit, label %loop
 
+exit:
+  ret void
+}
+
+; The byte value PHI precedes the address PHI after LSR.
+; CHECK-LABEL: fill_page:
+; CHECK: LXI H, page
+; CHECK: MOV M, A
+; CHECK-NEXT: INX H
+; CHECK-NEXT: INR A
+; CHECK-NEXT: JNZ
+define void @fill_page() {
+entry:
+  br label %loop
+loop:
+  %v = phi i8 [ 0, %entry ], [ %vn, %loop ]
+  %i = phi i16 [ 0, %entry ], [ %in, %loop ]
+  %p = getelementptr i8, ptr @page, i16 %i
+  store i8 %v, ptr %p
+  %vn = add i8 %v, 1
+  %in = add i16 %i, 1
+  %done = icmp eq i16 %in, 256
+  br i1 %done, label %exit, label %loop
+exit:
+  ret void
+}
+
+; An even increment wraps before the end of the page.
+; CHECK-LABEL: fill_even:
+; CHECK: LXI H, page
+; CHECK: MVI [[COUNT:[BCDE]]], 0x40
+; CHECK-COUNT-4: ADI 2
+; CHECK-NEXT: DCR [[COUNT]]
+; CHECK-NEXT: JNZ
+define void @fill_even() {
+entry:
+  br label %loop
+loop:
+  %v = phi i8 [ 0, %entry ], [ %vn, %loop ]
+  %i = phi i16 [ 0, %entry ], [ %in, %loop ]
+  %p = getelementptr i8, ptr @page, i16 %i
+  store i8 %v, ptr %p
+  %vn = add i8 %v, 2
+  %in = add i16 %i, 1
+  %done = icmp eq i16 %in, 256
+  br i1 %done, label %exit, label %loop
 exit:
   ret void
 }

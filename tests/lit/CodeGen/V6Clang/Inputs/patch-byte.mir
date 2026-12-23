@@ -1,0 +1,30 @@
+# The first reload becomes the patch site. A second read and unchanged
+# write are redundant, but the reload after an accumulator change is not.
+# CHECK-LABEL: patched:
+# CHECK: STA [[SLOT:\.LLo61_[0-9]+]]+1
+# CHECK-NEXT: [[SLOT]]:
+# CHECK-NEXT: MVI A, 0
+# CHECK-NEXT: INR A
+# CHECK-NEXT: MOV B, A
+# CHECK-NEXT: LDA [[SLOT]]+1
+# CHECK-NEXT: RET
+--- |
+  define i8 @patched(i8 %a) norecurse { ret i8 %a }
+...
+---
+name: patched
+tracksRegLiveness: true
+stack:
+  - { id: 0, type: spill-slot, size: 1, alignment: 1 }
+body: |
+  bb.0:
+    liveins: $a
+    V6CLANG_SPILL8 killed $a, %stack.0, implicit-def $flags
+    $a = V6CLANG_RELOAD8 %stack.0, implicit-def $flags
+    $a = V6CLANG_RELOAD8 %stack.0, implicit-def $flags
+    V6CLANG_SPILL8 $a, %stack.0, implicit-def $flags
+    $a = INRr $a, implicit-def $flags
+    $b = MOVrr $a
+    $a = V6CLANG_RELOAD8 %stack.0, implicit-def $flags
+    RET implicit $a, implicit $b, implicit-def $sp, implicit $sp
+...

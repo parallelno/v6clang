@@ -8,8 +8,8 @@
 // references a slot whose value is still in a register, the RELOAD is
 // replaced with a MOV (or erased if dest == source).
 //
-// Special case: when a SPILL has isKill=true and the very next instruction
-// is a RELOAD of the same slot, clear isKill so PEI emits an in-place
+// Special case: when a killed SPILL is followed by a RELOAD of the same
+// slot across independent instructions, clear isKill so PEI emits an in-place
 // restore instead of the full reload sequence.
 //
 //===----------------------------------------------------------------------===//
@@ -104,7 +104,7 @@ bool V6ClangSpillForwarding::processBlock(MachineBasicBlock &MBB) {
       bool IsKill = MI.getOperand(0).isKill();
 
       // Redundant store: slot already holds this register's value.
-      if (!IsKill) {
+      {
         auto It = Avail.find(FI);
         if (It != Avail.end() && It->second == SrcReg) {
           // Slot already contains this value — erase the SPILL.
@@ -115,12 +115,19 @@ bool V6ClangSpillForwarding::processBlock(MachineBasicBlock &MBB) {
       }
 
       if (IsKill) {
-        // Peek ahead: if next MI is a RELOAD of the same frame index,
-        // clear isKill and forward.
+        // A killed register still holds its bits until overwritten. Extend
+        // its life only through independent instructions in this block.
         auto NextIt = std::next(MII);
+        while (NextIt != MIE &&
+               (NextIt->getOpcode() == V6Clang::MOVrr ||
+                (!NextIt->mayLoadOrStore() && !NextIt->isTerminator() &&
+                 !NextIt->isCall() && !NextIt->hasUnmodeledSideEffects())) &&
+               !NextIt->readsRegister(SrcReg, TRI) &&
+               !NextIt->modifiesRegister(SrcReg, TRI))
+          ++NextIt;
         if (NextIt != MIE && isReload(NextIt->getOpcode())) {
           int ReloadFI = NextIt->getOperand(1).getIndex();
-          if (ReloadFI == FI) {
+          if (ReloadFI == FI && is16Bit(Opc) == is16Bit(NextIt->getOpcode())) {
             Register DstReg = NextIt->getOperand(0).getReg();
             // Clear isKill so PEI emits in-place restore for SPILL.
             MI.getOperand(0).setIsKill(false);
@@ -161,7 +168,7 @@ bool V6ClangSpillForwarding::processBlock(MachineBasicBlock &MBB) {
           }
         }
 
-        // Kill with no adjacent reload — register dead, slot orphaned.
+        // No safe reload to forward to.
         Avail.erase(FI);
         ++MII;
         continue;

@@ -2,15 +2,8 @@
 //
 // Part of the V6CLANG backend for LLVM.
 //
-// Post-RA MachineFunction pass that previously eliminated redundant
-// accumulator (A) moves within a basic block.
-//
-// As of O92, the redundant-move elimination logic has been folded into the
-// unified cross-BB physical-register value-forwarding pass
-// (V6ClangRegValueForwarding), which subsumes this pass's A-specific, intra-block
-// behavior with a register-agnostic, cross-block dataflow. This pass is
-// retained as a no-op placeholder in the pipeline; it no longer performs any
-// transformation.
+// Shorten accumulator live ranges before register allocation. Redundant
+// physical moves are handled later by V6ClangRegValueForwarding.
 //
 //===----------------------------------------------------------------------===//
 
@@ -18,6 +11,10 @@
 #include "MCTargetDesc/V6ClangMCTargetDesc.h"
 #include "llvm/CodeGen/MachineFunctionPass.h"
 #include "llvm/CodeGen/MachineInstrBuilder.h"
+#include "llvm/CodeGen/MachineRegisterInfo.h"
+#include "llvm/CodeGen/TargetInstrInfo.h"
+#include "llvm/CodeGen/TargetSubtargetInfo.h"
+#include "V6ClangISelLowering.h"
 #include "llvm/Support/CommandLine.h"
 
 using namespace llvm;
@@ -47,11 +44,229 @@ public:
 
 char V6ClangAccumulatorPlanning::ID = 0;
 
+// Match a dense record written through a single pointer PHI. SelectionDAG
+// may schedule the independent fields in reverse order. Thread one pointer
+// through the stores instead of keeping multiple base+offset pairs live.
+static bool streamRecordStores(MachineBasicBlock &MBB, const TargetInstrInfo &TII) {
+  MachineFunction &MF = *MBB.getParent();
+  auto &MRI = MF.getRegInfo();
+  if (!MBB.isSuccessor(&MBB) || MF.getFunction().hasOptSize() ||
+      MF.getFunction().hasOptNone() || !MRI.isSSA())
+    return false;
+
+  auto Def = [&](Register R) -> MachineInstr * {
+    return R.isVirtual() ? MRI.getVRegDef(R) : nullptr;
+  };
+  auto Constant = [&](Register R, unsigned Opc) -> int64_t {
+    auto *MI = Def(R);
+    if (!MI || MI->getOpcode() != Opc || !MI->getOperand(1).isImm())
+      return -1;
+    return MI->getOperand(1).getImm();
+  };
+  struct Field {
+    MachineInstr *Store;
+    Register Value;
+    unsigned Offset;
+    unsigned Width;
+  };
+  SmallVector<Field, 4> Fields;
+  Register Base;
+  MachineInstr *Advance = nullptr;
+  for (MachineInstr &MI : MBB) {
+    unsigned Op = MI.getOpcode();
+    if (Op == V6Clang::V6CLANG_ADD16 && Base &&
+        MI.getOperand(1).getReg() == Base) {
+      Advance = &MI;
+      break;
+    }
+    if (Op != V6Clang::V6CLANG_STORE16_P && Op != V6Clang::V6CLANG_STORE8_P) {
+      if (!Fields.empty() && Op != V6Clang::V6CLANG_BUILD_PAIR &&
+          Op != V6Clang::V6CLANG_INX16 && Op != V6Clang::V6CLANG_DAD &&
+          !MI.isDebugInstr())
+        return false;
+      continue;
+    }
+    if (!MI.hasOneMemOperand() || !MI.memoperands().front()->isUnordered() ||
+        MI.getOperand(0).getSubReg() || MI.getOperand(1).getSubReg() ||
+        MI.memoperands().front()->isAtomic() || Fields.size() == 4)
+      return false;
+    Register Addr = MI.getOperand(1).getReg();
+    auto *A = Def(Addr);
+    if (!A)
+      return false;
+    int64_t Offset = 0;
+    if (A->getOpcode() == V6Clang::V6CLANG_INX16 ||
+        A->getOpcode() == V6Clang::V6CLANG_DAD) {
+      Offset = A->getOpcode() == V6Clang::V6CLANG_INX16
+                   ? A->getOperand(2).getImm()
+                   : Constant(A->getOperand(2).getReg(), V6Clang::LXI);
+      Addr = A->getOperand(1).getReg();
+    }
+    if (Offset < 0 || Offset > 7 || (Base && Base != Addr))
+      return false;
+    Base = Addr;
+    Register Val = MI.getOperand(0).getReg();
+    unsigned Width = Op == V6Clang::V6CLANG_STORE16_P ? 2 : 1;
+    if (Width == 2) {
+      auto *Pair = Def(Val);
+      if (!Pair || Pair->getOpcode() != V6Clang::V6CLANG_BUILD_PAIR ||
+          Pair->getOperand(1).getSubReg() || Pair->getOperand(2).getSubReg() ||
+          Constant(Pair->getOperand(2).getReg(), V6Clang::MVIr) != 0)
+        return false;
+      Val = Pair->getOperand(1).getReg();
+    }
+    if (!Val.isVirtual())
+      return false;
+    Fields.push_back({&MI, Val, unsigned(Offset), Width});
+  }
+  if (!Advance || !Advance->registerDefIsDead(V6Clang::FLAGS) ||
+      Fields.size() < 2 || !Def(Base) || !Def(Base)->isPHI() ||
+      Def(Base)->getParent() != &MBB || !Advance->getOperand(0).getReg().isVirtual() ||
+      !Def(Base)->readsRegister(Advance->getOperand(0).getReg()))
+    return false;
+  llvm::sort(Fields, [](const Field &A, const Field &B) { return A.Offset < B.Offset; });
+  unsigned Size = 0;
+  for (const Field &F : Fields) {
+    if (F.Offset != Size)
+      return false;
+    Size += F.Width;
+  }
+  if (Constant(Advance->getOperand(2).getReg(), V6Clang::LXI) != Size)
+    return false;
+
+  SmallVector<Register, 8> Producers;
+  Register Ptr = Base;
+  MRI.clearKillFlags(Base);
+  for (const Field &F : Fields) {
+    MRI.clearKillFlags(F.Value);
+    auto DL = F.Store->getDebugLoc();
+    for (unsigned Byte = 0; Byte < F.Width; ++Byte) {
+      auto Store = BuildMI(MBB, *Advance, DL, TII.get(Byte ? V6Clang::V6CLANG_STORE8_IMM_P
+                                                           : V6Clang::V6CLANG_STORE8_P));
+      if (Byte)
+        Store.addImm(0);
+      else
+        Store.addReg(F.Value);
+      Store.addReg(Ptr).addMemOperand(
+          MF.getMachineMemOperand(F.Store->memoperands().front(), Byte, 1));
+      Register Next = MRI.createVirtualRegister(MRI.getRegClass(Base));
+      BuildMI(MBB, *Advance, DL, TII.get(V6Clang::V6CLANG_INX16), Next)
+          .addReg(Ptr).addImm(1);
+      Ptr = Next;
+    }
+    if (F.Width == 2)
+      Producers.push_back(F.Store->getOperand(0).getReg());
+    if (F.Offset)
+      Producers.push_back(F.Store->getOperand(1).getReg());
+    F.Store->eraseFromParent();
+  }
+  MRI.replaceRegWith(Advance->getOperand(0).getReg(), Ptr);
+  Advance->eraseFromParent();
+  // Generic DCE treats the target's BUILD_PAIR and DAD pseudos as
+  // potential side effects. Drop just the now-unused matched producers.
+  for (Register R : Producers) {
+    MachineInstr *MI = Def(R);
+    if (MI && MRI.use_nodbg_empty(R) &&
+        (MI->getOpcode() != V6Clang::V6CLANG_DAD ||
+         MI->registerDefIsDead(V6Clang::FLAGS))) {
+      MRI.markUsesInDebugValueAsUndef(R);
+      MI->eraseFromParent();
+    }
+  }
+  return true;
+}
+
+// SUB16 ends with SBB and a flag-preserving MOV. In a distance loop,
+// schedule it after the independent store and pointer advance so its
+// borrow can replace the compare without keeping the old distance live.
+static bool foldDistanceBranch(MachineBasicBlock &MBB, MachineInstr &Br,
+                               const TargetInstrInfo &TII) {
+  if (Br.getOpcode() != V6Clang::V6CLANG_BR_CC16 || !MBB.isSuccessor(&MBB) ||
+      !MBB.getParent()->getRegInfo().isSSA() ||
+      !Br.getOperand(0).getReg().isVirtual() || !Br.getOperand(1).getReg().isVirtual() ||
+      Br.getOperand(0).getSubReg() || Br.getOperand(1).getSubReg() ||
+      !Br.registerDefIsDead(V6Clang::FLAGS))
+    return false;
+  int64_t CC = Br.getOperand(2).getImm();
+  if (CC != V6ClangCC::COND_C && CC != V6ClangCC::COND_NC)
+    return false;
+  MachineInstr *Sub = nullptr;
+  for (MachineInstr &MI : MBB) {
+    if (&MI == &Br)
+      break;
+    if (MI.isPHI() || MI.isDebugInstr())
+      continue;
+    if (MI.getOpcode() == V6Clang::V6CLANG_SUB16 && !Sub &&
+        MI.registerDefIsDead(V6Clang::FLAGS) &&
+        !MI.getOperand(1).getSubReg() && !MI.getOperand(2).getSubReg() &&
+        MI.getOperand(1).getReg() == Br.getOperand(0).getReg() &&
+        MI.getOperand(2).getReg() == Br.getOperand(1).getReg()) {
+      Sub = &MI;
+      continue;
+    }
+    if (MI.getOpcode() != V6Clang::V6CLANG_STORE8_IMM_P &&
+        MI.getOpcode() != V6Clang::V6CLANG_ADD16)
+      return false;
+    if (Sub && MI.readsRegister(Sub->getOperand(0).getReg()))
+      return false;
+  }
+  if (!Sub || !Sub->getOperand(0).getReg().isVirtual())
+    return false;
+  MBB.splice(Br.getIterator(), &MBB, Sub->getIterator());
+  Sub->clearRegisterDeads(V6Clang::FLAGS);
+  BuildMI(MBB, Br, Br.getDebugLoc(), TII.get(V6Clang::V6CLANG_BRCOND))
+      .addMBB(Br.getOperand(3).getMBB()).addImm(CC);
+  Br.eraseFromParent();
+  return true;
+}
+
 bool V6ClangAccumulatorPlanning::runOnMachineFunction(MachineFunction &MF) {
-  // Redundant accumulator-move elimination is now handled by O92
-  // (V6ClangRegValueForwarding). This pass is a no-op placeholder.
-  (void)DisableAccPlanning;
-  return false;
+  if (DisableAccPlanning)
+    return false;
+
+  bool Changed = false;
+  const auto &TII = *MF.getSubtarget().getInstrInfo();
+  for (MachineBasicBlock &MBB : MF) {
+    Changed |= streamRecordStores(MBB, TII);
+    auto Br = MBB.getFirstTerminator();
+    if (Br != MBB.end() && foldDistanceBranch(MBB, *Br, TII)) {
+      Changed = true;
+      continue;
+    }
+    if (Br == MBB.end() || Br->getOpcode() != V6Clang::V6CLANG_BRCOND ||
+        std::distance(MBB.begin(), Br) < 3 ||
+        llvm::any_of(MBB.successors(), [](MachineBasicBlock *Succ) {
+          return Succ->isLiveIn(V6Clang::FLAGS);
+        }))
+      continue;
+    int64_t CC = Br->getOperand(1).getImm();
+    if (CC != V6ClangCC::COND_P && CC != V6ClangCC::COND_M)
+      continue;
+
+    // ADD A,A; STA addr; test sign(old A). STA preserves the
+    // carry from doubling, so the input need not survive the write.
+    auto Test = std::prev(Br);
+    auto Store = std::prev(Test);
+    auto Add = std::prev(Store);
+    if (Test->getOpcode() != V6Clang::V6CLANG_CMP8_ZERO ||
+        Store->getOpcode() != V6Clang::STA ||
+        Add->getOpcode() != V6Clang::ADDr ||
+        !Add->getOperand(1).getReg().isVirtual() ||
+        Add->getOperand(1).getReg() != Add->getOperand(2).getReg() ||
+        Add->getOperand(1).getSubReg() ||
+        Add->getOperand(0).getReg() != Store->getOperand(0).getReg() ||
+        !Add->getOperand(0).getReg().isVirtual() ||
+        !MF.getRegInfo().hasOneNonDBGUse(Add->getOperand(0).getReg()) ||
+        Test->getOperand(0).getReg() != Add->getOperand(2).getReg() ||
+        Test->getOperand(0).getSubReg() || Add->getOperand(2).getSubReg())
+      continue;
+    Br->getOperand(1).setImm(CC == V6ClangCC::COND_P ? V6ClangCC::COND_NC
+                                                     : V6ClangCC::COND_C);
+    Add->clearRegisterDeads(V6Clang::FLAGS);
+    Test->eraseFromParent();
+    Changed = true;
+  }
+  return Changed;
 }
 
 FunctionPass *llvm::createV6ClangAccumulatorPlanningPass() {

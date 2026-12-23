@@ -72,3 +72,20 @@ entry:
 ; NOIPRA:       LXI H, 0
 ; NOIPRA-NEXT:  RET
 ; NOIPRA-NOT:   PUSH PSW
+
+define void @opaque_asm() naked noinline {
+  call void asm sideeffect "LXI H, 0\0A\09RET", ""()
+  unreachable
+}
+
+; IPRA cannot infer the actual clobbers of a naked assembly function.
+; IPRA-LABEL: test_naked:
+; IPRA: SHLD [[SLOT:[.A-Za-z0-9_]+]]+1
+; IPRA-NEXT: CALL opaque_asm
+; IPRA-NEXT: [[SLOT]]:
+; IPRA-NEXT: LXI H, 0
+; IPRA-NEXT: RET
+define i16 @test_naked(i16 %x) {
+  call void @opaque_asm()
+  ret i16 %x
+}

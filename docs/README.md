@@ -38,7 +38,7 @@ Goal: **C source → Clang → LLVM IR → V6CLANG backend → flat binary → V
 - **V6CLANG backend source**: [llvm/lib/Target/V6Clang/](../llvm/lib/Target/V6Clang/) — git-tracked mirror
 - **Golden tests**: [tests/golden/](../tests/golden/) — emulator trust baseline
 - **Vector 06c CPU timings**: [Vector_06c_instruction_timings.md](Vector_06c_instruction_timings.md)
-- **Benchmarks vs other 8080 C compilers**: [benchmarks.md](benchmarks.md) (driver: [tests/benchmarks_c/](../tests/benchmarks_c/README.md))
+- **Runtime and 8080 compiler benchmarks**: [results](../tests/benchmarks/results.md) and [setup](../tests/benchmarks/README.md)
 
 ## Milestone Status
 
