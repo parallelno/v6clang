@@ -56,6 +56,8 @@ Checksums are the expected 16-bit values in HL. Recursive `k_fib` is excluded.
 | k_columns | 137 B / 174,224 | 327 B / 196,308 | 0.89x | `0x1E00` |
 | k_bits | 192 B / 104,012 | 340 B / 118,400 | 0.88x | `0xCD14` |
 
+**Geometric mean V6/x80: 0.811x** across 11 kernels timed on both compilers (excluding compile-time-folded results).
+
 ## Reproducing
 
 ```

@@ -38,6 +38,7 @@ import subprocess
 import sys
 from dataclasses import dataclass
 from pathlib import Path
+from statistics import geometric_mean
 from tempfile import TemporaryDirectory
 
 HERE = Path(__file__).resolve().parent
@@ -436,6 +437,7 @@ def run_x80_kernels() -> tuple[list[str], bool]:
                     if kernel == "k_none":
                         break
 
+    ratios = []
     for kernel, checksum in KERNEL_CHECKSUMS.items():
         if kernel == "k_none":
             continue
@@ -449,10 +451,19 @@ def run_x80_kernels() -> tuple[list[str], bool]:
                 cells.append(f"{size} B / {f'{cycles:,}' if cycles else 'folded'}")
         v6 = measured.get(("v6clang", kernel))
         ref = measured.get(("x80cc", kernel))
-        ratio = f"{v6[1] / ref[1]:.2f}x" if v6 and ref and v6[1] and ref[1] else "-"
+        ratio = "-"
+        if v6 and ref and v6[1] and ref[1]:
+            ratios.append(v6[1] / ref[1])
+            ratio = f"{ratios[-1]:.2f}x"
         row = f"| {kernel} | {cells[0]} | {cells[1]} | {ratio} | `0x{checksum:04X}` |"
         lines.append(row)
         print(row)
+    if ratios:
+        summary = (f"**Geometric mean V6/x80: {geometric_mean(ratios):.3f}x** "
+                   f"across {len(ratios)} kernels timed on both compilers "
+                   "(excluding compile-time-folded results).")
+        lines.extend(["", summary])
+        print(f"\n{summary}")
     return lines + [""], fail
 
 
