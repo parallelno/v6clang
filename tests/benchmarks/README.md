@@ -88,26 +88,65 @@ Prerequisites:
 
 ### x80cc comparison kernels
 
-The same command runs the 14 non-recursive kernels from the x80cc
-comparison when the upstream source is available. Save
-[the upstream `kernels.c`](https://x80cc.zx-pk.com/bench/kernels.c) as
-`tests/benchmarks/build/x80cc/kernels.c`, or set `X80CC_BENCH` to the
-directory containing it. The measured source has SHA-256
-`26b3dda24afd6766abc38f29856161a4fd3cec25a2969a2833362fcd1189f8c7`.
-The runner derives a separate V6CLANG source by removing `fib` and `k_fib`;
-the remaining functions and inlining decisions are unchanged. The source
-is not bundled, and the runner does not download tools or fixtures.
+The same command runs 18 non-recursive kernels from the
+[bundled CC0 comparison fixture](src/x80cc_kernels.c). This includes
+`k_strings`, `k_structs`, and `k_longs`, which read volatile input so
+their work cannot be folded away, and `k_pressure`, which keeps eight
+words live across a loop. The original kernels remain for comparison.
+To test a different revision that defines the same kernels, set `X80CC_BENCH`
+to the directory containing its `kernels.c`. The runner removes only
+`fib` and `k_fib` from the V6CLANG copy.
 
-Extract the [x80cc Windows 0.12.0 release](https://github.com/CityAceE/x80cc/releases/tag/v0.12.0)
-alongside `kernels.c` so that `x80cc-*/bin/x80cc.exe` is discoverable, or set
+Extract the [x80cc Windows 0.13.0 release](https://github.com/CityAceE/x80cc/releases/tag/v0.13.0)
+under `tests/benchmarks/build/x80cc` so that `x80cc-*/bin/x80cc.exe` is discoverable, or set
 `X80CC` to the executable directly. Put `sjasmplus.exe` alongside `x80cc.exe`
-or on `PATH` for the test target. Without the source at the default location, the suite is marked
-skipped; without x80cc, V6CLANG still runs against the reference checksums.
-Both compilers use `-O2`, and all
-14 kernels must halt with their expected 16-bit checksum in HL. To time
-only the kernel, the runner first subtracts the same ROM's startup and
-shutdown cycles measured with `main` replaced by a return instruction,
-then subtracts the corrected `k_none` baseline.
+or on `PATH` for the test target. Without x80cc, V6CLANG still runs against
+the reference checksums. V6CLANG uses `-O2`; x80cc uses `-O2` and `-O3`
+with `--target=test`. All 18 kernels
+must halt with their expected 16-bit checksum in HL. For timing, the
+runner subtracts each ROM's startup and shutdown cycles measured with
+`main` replaced by a return instruction, then subtracts the corrected
+`k_none` baseline. For size, it subtracts the matching compiler and
+optimization level's `k_none` image size. The reported extra bytes include
+any kernel-specific data and padding, not just instructions.
+
+### Decompression workloads
+
+The [LZ4 block decoder](src/lz4_unpack.c) benchmarks a real asset-loading
+workload separately from the upstream comparison. The runner packs four
+16 KiB banks of tiles into standard LZ4 blocks and builds the same decoder
+and data with both compilers. The decoder writes directly into RAM-disk 0
+through the Vector-06C's `0xA000`–`0xDFFF` window. Its hot path must track
+the compressed input, output pointer, match source, lengths, and bounds
+on the 8080's three general-purpose register pairs.
+
+The runner checks that each LZ4 **full ROM** (the complete generated image) is
+strictly between 32 and 42 KiB and does not overlap the mapped window.
+It compares all 65,536 unpacked bytes against the original data in the
+emulator's physical RAM-disk dump.
+
+The [fixed-point JPEG renderer](src/jpeg_unpack.c) decodes a bundled 48×32
+baseline JPEG with three full-resolution components. It parses the file's
+quantization and Huffman tables, runs a two-pass integer inverse discrete cosine
+transform, converts the decoded samples to RGB, and draws a centered image in
+the Vector-06C's four screen planes. The runner compares the resulting palette
+indices with a reference prepared from FFmpeg, allowing up to 5% disagreement
+for differences in rounding. It separately checks that the emulator screenshot
+uses the programmed RGB color at every picture pixel. Passing captures are
+saved as `build/jpeg-v6clang.bmp` and `build/jpeg-x80cc.bmp`.
+
+The runner keeps the latest LZ4 and JPEG ROMs directly in `build/` as
+`v6clang_lz4_unpack_O2.rom`, `v6clang_jpeg_unpack_O2.rom`,
+`x80cc_lz4_unpack_O3.rom`, and `x80cc_jpeg_unpack_O3.rom`.
+The empty-main timing probes are not retained.
+
+The results report **full ROM** and **executable code** separately. Executable
+code is the linked `.text` size for V6CLANG and the assembled instruction byte
+count for x80cc, including startup, shutdown and support routines but excluding
+compressed payloads and other data. Timing excludes startup, shutdown and empty
+entry overhead; the JPEG workload includes display setup and raster settling.
+Neither workload requires the upstream `kernels.c` fixture. Both run with
+V6CLANG even if the optional x80cc toolchain is absent.
 
 ## Adding a new compiler
 

@@ -18,10 +18,9 @@ Environment variables:
             bin/zcc.exe and lib/config). Enables the z88dk/sccz80
             comparator column; skipped if unset.
     V6ASM   (required) Reference assembler for the runtime benchmarks.
-    X80CC_BENCH (optional) Directory containing upstream kernels.c.
-            Defaults to tests/benchmarks/build/x80cc.
-    X80CC   (optional) Path to x80cc.exe. Defaults to the local 0.12.0
-            release in the fixture directory if present.
+    X80CC_BENCH (optional) Directory containing a replacement kernels.c.
+    X80CC   (optional) Path to x80cc.exe. Defaults to a local release
+            under tests/benchmarks/build/x80cc.
 
 The v6clang baseline uses this repo's own clang (llvm-build/bin/clang.exe)
 and needs no environment variable.
@@ -33,7 +32,9 @@ from __future__ import annotations
 
 import argparse
 import os
+import random
 import re
+import struct
 import subprocess
 import sys
 from dataclasses import dataclass
@@ -56,7 +57,7 @@ Z88DK = Path(os.environ["Z88DK"]) if os.environ.get("Z88DK") else None
 ZCC = Z88DK / "bin" / "zcc.exe" if Z88DK else None
 ZCC_BIN = ZCC.parent if ZCC else None
 ZCC_CFG = Z88DK / "lib" / "config" if Z88DK else None
-X80_BENCH = Path(os.environ.get("X80CC_BENCH", BUILD / "x80cc")).resolve()
+X80_BUILD = BUILD / "x80cc"
 
 PROGRAMS = ["bsort", "sieve", "fib_crc", "fannkuch", "lfsr16"]
 EXPECTED = {"bsort": 0x98, "sieve": 0xEC, "fib_crc": 0x2B, "fannkuch": 0x10,
@@ -66,6 +67,7 @@ KERNEL_CHECKSUMS = {
     "k_crc": 0x0000, "k_sort": 0x06A0, "k_sieve": 0x00AC, "k_string": 0x2310,
     "k_muldiv": 0xE5E1, "k_struct": 0xFF90, "k_calls": 0x27B6, "k_long": 0xB2E8,
     "k_memset": 0x0855, "k_columns": 0x1E00, "k_bits": 0xCD14,
+    "k_strings": 0xFF4E, "k_structs": 0xE82A, "k_longs": 0x6353, "k_pressure": 0x20C7,
 }
 # Environment variable each optional comparator depends on, and how to set it.
 COMPILER_ENV = {
@@ -333,31 +335,163 @@ def run_runtime_benchmarks(verbose: bool) -> tuple[list[str], bool]:
     return lines + [""], failed
 
 
-def run_kernel_rom(image: Path) -> tuple[int, int, int]:
-    out = run_checked(emulator_command(image, 0x0100))
+RAMDISK_WINDOW = 0xA000
+RAMDISK_BLOCK = 0x4000
+
+
+def verify_ramdisk(out: str, blocks: list[bytes]) -> None:
+    _, marker, dump = out.partition("RAMDISK 0:\n")
+    if not marker:
+        raise RuntimeError("v6emul did not dump RAM-disk 0")
+    rows = dict(re.findall(r"^([0-9A-Fa-f]{6}):((?: [0-9A-Fa-f]{2}){16})$", dump, re.MULTILINE))
+    for bank, expected in enumerate(blocks):
+        start = bank * 0x10000 + RAMDISK_WINDOW
+        try:
+            actual = bytes.fromhex("".join(rows[f"{addr:06X}"]
+                                           for addr in range(start, start + RAMDISK_BLOCK, 16)))
+        except KeyError as exc:
+            raise RuntimeError(f"incomplete RAM-disk dump at {exc}") from exc
+        if actual != expected:
+            offset = next(i for i, (a, b) in enumerate(zip(actual, expected)) if a != b)
+            raise RuntimeError(f"RAM-disk bank {bank} mismatch at 0x{RAMDISK_WINDOW + offset:04X}: "
+                               f"got 0x{actual[offset]:02X}, expected 0x{expected[offset]:02X}")
+
+
+def verify_jpeg_screen(out: str, screenshot: Path, expected: bytes) -> None:
+    _, marker, dump = out.partition("MEMORY:\n")
+    rows = re.findall(r"^([0-9A-F]{4}):((?: [0-9A-F]{2}){16})$", dump, re.MULTILINE)
+    if not marker or [int(addr, 16) for addr, _ in rows] != list(range(0, 0x10000, 16)):
+        raise RuntimeError("incomplete or unordered emulator memory dump")
+    memory = bytes.fromhex("".join(row for _, row in rows))
+    planes = (0xe000, 0xc000, 0xa000, 0x8000)
+    palette = (0, 4, 0x20, 0x24, 0x80, 0x84, 0xa0, 0xa4,
+               0, 7, 0x38, 0x3f, 0xc0, 0xc7, 0xf8, 0xff)
+    bmp = screenshot.read_bytes()
+    if len(bmp) < 54 or bmp[:2] != b"BM":
+        raise RuntimeError("expected an emulator BMP screenshot")
+    offset, = struct.unpack_from("<I", bmp, 10)
+    width, height, _, bpp = struct.unpack_from("<iiHH", bmp, 18)
+    if (width, height, bpp) != (256, 256, 24) or offset + width * height * 3 > len(bmp):
+        raise RuntimeError("unexpected JPEG screenshot dimensions or format")
+
+    colors = bytearray()
+    for y in range(112, 144):
+        for x in range(104, 152):
+            address = (x // 8) * 256 + 255 - y
+            mask = 0x80 >> (x & 7)
+            index = sum(1 << n for n, base in enumerate(planes) if memory[base + address] & mask)
+            color = palette[index]
+            pixel = offset + ((255 - y) * 256 + x) * 3
+            if bmp[pixel:pixel + 3] != bytes((color & 0xc0, (color & 0x38) << 2, (color & 7) << 5)):
+                raise RuntimeError(f"hardware palette mismatch at ({x}, {y}), index {index}")
+            colors.append(index)
+    if not all(any(color & (1 << n) for color in colors) for n in range(4)):
+        raise RuntimeError("JPEG did not draw into all four screen planes")
+    if len(expected) != len(colors):
+        raise RuntimeError("invalid JPEG color reference dimensions")
+    matches = sum(a == b for a, b in zip(colors, expected))
+    # The reference uses FFmpeg's IDCT and conversion, which round differently.
+    if matches * 100 < len(colors) * 95:
+        raise RuntimeError(f"JPEG reference color match {matches}/{len(colors)} is below 95%")
+
+
+def run_kernel_rom(image: Path, blocks: list[bytes] | None = None,
+                   screen: bytes | None = None, expected: int | None = None) -> tuple[int, int, int]:
+    cmd = emulator_command(image, 0x0100)
+    if blocks is not None:
+        cmd += ["--dump-ramdisk", "0"]
+    if screen is not None:
+        screenshot = image.with_suffix(".bmp")
+        cmd += ["--dump-memory", "--screenshot", str(screenshot)]
+    out = run_checked(cmd)
     halt = re.search(r"HALT at PC=0x([0-9A-Fa-f]+) after (\d+) cpu_cycles", out)
     high = re.search(r"\bH=([0-9A-Fa-f]{2})\b", out)
     low = re.search(r"\bL=([0-9A-Fa-f]{2})\b", out)
     if not (halt and high and low):
         raise RuntimeError(f"{image.name}: no HALT with HL within {MAX_CYCLES:,} cycles")
-    return int(halt[1], 16), int(halt[2]), int(high[1] + low[1], 16)
+    checksum = int(high[1] + low[1], 16)
+    if expected is not None and checksum != expected:
+        raise RuntimeError(f"{image.name}: got HL=0x{checksum:04X}, expected 0x{expected:04X}")
+    if blocks is not None:
+        verify_ramdisk(out, blocks)
+    if screen is not None:
+        verify_jpeg_screen(out, screenshot, screen)
+    return int(halt[1], 16), int(halt[2]), checksum
 
 
-def measure_kernel(compiler: Path, source: Path, kernel: str, x80: bool,
-                   work: Path) -> tuple[int, int]:
+def executable_size(symbols: Path, image: bytes, x80: bool) -> int:
+    if x80:
+        listing = symbols.with_suffix(".lst").read_text(encoding="utf-8")
+        # sjasmplus prints the emitted bytes next to each source instruction.
+        # Data directives and their continuation lines aren't instructions.
+        mnemonics = set(("adc add and call ccf cp cpl daa dec di ei ex halt inc jp ld nop or "
+                         "out in pop push ret rlca rla rrca rra rst sbc scf sub xor").split())
+        data_directives = {"db", "defb", "dw", "defw", "ds", "defs", "align", "block"}
+        pattern = r"^[ \t]*\d+\+?[ \t]+([0-9a-f]{4}) ((?:[0-9a-f]{2}(?: |$))+)[ \t]*(.*)$"
+        code = end = 0
+        is_data = False
+        for addr, raw, statement in re.findall(pattern, listing, re.MULTILINE | re.IGNORECASE):
+            start = int(addr, 16) - 0x0100
+            emitted = bytes.fromhex(raw)
+            if not 0 <= start < len(image):
+                continue
+            if start != end or image[start:start + len(emitted)] != emitted:
+                raise RuntimeError(f"x80cc listing does not match the ROM at {addr}")
+            end += len(emitted)
+            statement = re.sub(r"^[\w.]+:?[ \t]+(?=(?:def[bsw]|db|ds|dw)\b)", "", statement,
+                               flags=re.IGNORECASE)
+            statement = re.sub(r"^[\w.]+:[ \t]*", "", statement).split(";", 1)[0].split()
+            if statement:
+                mnemonic = statement[0].lower()
+                is_data = mnemonic in data_directives
+                if not is_data and mnemonic not in mnemonics:
+                    raise RuntimeError(f"unrecognized x80cc listing statement at {addr}: {mnemonic}")
+            elif not is_data:
+                raise RuntimeError(f"unclassified x80cc listing bytes at {addr}")
+            if not is_data:
+                code += len(emitted)
+        if end != len(image):
+            raise RuntimeError(f"x80cc listing covers {end} of {len(image)} ROM bytes")
+    else:
+        text = symbols.read_text(encoding="utf-8")
+        sections = re.findall(r"^\s*[0-9a-f]+\s+[0-9a-f]+\s+([0-9a-f]+)\s+\d+\s+\.text\s*$",
+                              text, re.MULTILINE | re.IGNORECASE)
+        code = sum(int(size, 16) for size in sections)
+    if not 0 < code <= len(image):
+        raise RuntimeError(f"invalid executable byte count ({code}) in {symbols}")
+    return code
+
+
+def measure_kernel(compiler: Path, source: Path, kernel: str, expected: int, x80: bool,
+                   work: Path, blocks: list[bytes] | None = None,
+                   screen: bytes | None = None, video: bool = False,
+                   keep_rom_as: Path | None = None, x80_opt: str = "-O3") -> tuple[int, int, int | None]:
     image = work / (f"{kernel}.bin" if x80 else f"{kernel}.rom")
     if x80:
         symbols = image.with_suffix(".sym")
         pattern = r"^_main: EQU 0x([0-9A-Fa-f]+)[ \t]*$"
-        flags = ["-O2", "-fno-localise", "-fno-eval-loops", "--target=test"]
+        flags = [x80_opt, "--target=test"]
+        if video:
+            flags.append("--stack-top=0x8000")
+        if blocks is not None or screen is not None:
+            flags.append("--lst")
     else:
         symbols = image.with_suffix(".map")
         pattern = r"^[ \t]*([0-9A-Fa-f]+)[ \t]+(?:[0-9A-Fa-f]+[ \t]+){3}main[ \t]*$"
         flags = ["-target", "i8080-unknown-v6clang", "-O2", f"-Wl,-Map={symbols}"]
+        if video:
+            flags.append("-Wl,--defsym=__stack_top=0x8000")
     run_checked([str(compiler), *flags, f"-DKERNEL={kernel}",
                  "-o", str(image), str(source)])
-    entries = re.findall(pattern, symbols.read_text(encoding="utf-8"), re.MULTILINE)
     data = image.read_bytes()
+    if keep_rom_as is not None:
+        keep_rom_as.write_bytes(data)
+    entries = re.findall(pattern, symbols.read_text(encoding="utf-8"), re.MULTILINE)
+    if blocks is not None:
+        if not 32 * 1024 < len(data) < 42 * 1024:
+            raise RuntimeError(f"{image.name}: {len(data):,} bytes; expected strictly between 32 and 42 KiB")
+        if len(data) + 0x0100 > RAMDISK_WINDOW:
+            raise RuntimeError(f"{image.name}: ROM overlaps the RAM-disk window")
     if len(entries) != 1 or not 0 <= (offset := int(entries[0], 16) - 0x0100) < len(data):
         raise RuntimeError(f"{image.name}: expected one main symbol inside the ROM")
 
@@ -365,44 +499,60 @@ def measure_kernel(compiler: Path, source: Path, kernel: str, x80: bool,
     probe = work / "empty-main.rom"
     probe.write_bytes(data[:offset] + b"\xC9" + data[offset + 1:])
     empty_pc, empty_cycles, _ = run_kernel_rom(probe)
-    pc, cycles, checksum = run_kernel_rom(image)
+    pc, cycles, _ = run_kernel_rom(image, blocks, screen, expected)
     if pc != empty_pc or cycles < empty_cycles:
         raise RuntimeError(f"{image.name}: normal and empty-main runs disagree")
-    if checksum != KERNEL_CHECKSUMS[kernel]:
-        raise RuntimeError(f"{image.name}: got HL=0x{checksum:04X}, "
-                           f"expected 0x{KERNEL_CHECKSUMS[kernel]:04X}")
-    return len(data), cycles - empty_cycles
+    code = executable_size(symbols, data, x80) if blocks is not None or screen is not None else None
+    return len(data), cycles - empty_cycles, code
 
 
-def run_x80_kernels() -> tuple[list[str], bool]:
-    lines = ["## x80cc comparison kernels", ""]
-    x80_source = X80_BENCH / "kernels.c"
-    if not x80_source.is_file():
-        message = "Skipped: upstream `kernels.c` not found; see the benchmark setup."
-        print(f"\n{message}")
-        required = bool(os.environ.get("X80CC_BENCH") or os.environ.get("X80CC"))
-        return lines + [message, ""], required
-
+def find_x80cc() -> Path | None:
     configured = os.environ.get("X80CC")
-    x80 = (Path(configured) if configured else
-           next(iter(sorted(X80_BENCH.glob("x80cc-*/bin/x80cc.exe"))), None))
-    have_x80 = x80 is not None and x80.is_file()
+    if configured:
+        x80 = Path(configured)
+        return x80 if x80.is_file() else None
+    dirs = [X80_BUILD]
+    if fixture_dir := os.environ.get("X80CC_BENCH"):
+        dirs.insert(0, Path(fixture_dir).resolve())
+    return next((exe for directory in dirs
+                 for exe in sorted(directory.glob("x80cc-*/bin/x80cc.exe"), reverse=True)), None)
+
+
+def run_x80_kernels(x80: Path | None) -> tuple[list[str], bool]:
+    lines = ["## x80cc comparison kernels", ""]
+    fixture_dir = os.environ.get("X80CC_BENCH")
+    x80_source = (Path(fixture_dir).resolve() / "kernels.c" if fixture_dir
+                  else SRC / "x80cc_kernels.c")
+    if not x80_source.is_file():
+        message = f"Missing x80cc comparison fixture: {x80_source}."
+        print(message, file=sys.stderr)
+        return lines + [message, ""], True
+
+    have_x80 = x80 is not None
+    configured = os.environ.get("X80CC")
     fail = bool(configured and not have_x80)
     if not have_x80:
-        message = "x80cc unavailable: set `X80CC` or install it in the fixture directory."
+        message = "x80cc unavailable: set `X80CC` or install it under `build/x80cc`."
         lines += [message, ""]
         print(f"\n{message}")
+    else:
+        try:
+            version = run_checked([str(x80), "--version"]).strip()
+        except (OSError, RuntimeError, subprocess.TimeoutExpired) as exc:
+            message = f"Could not identify x80cc: {exc}"
+            print(message, file=sys.stderr)
+            return lines + [message, ""], True
+        lines += [f"Local x80cc: `{version}`.", ""]
 
     lines += [
-        "Both toolchains run at `-O2`; x80cc uses `--target=test -fno-localise -fno-eval-loops`.",
-        "Each ROM's empty-main probe removes its own",
-        "startup and shutdown cost; `k_none` removes the remaining entry overhead.",
+        "V6CLANG runs at `-O2`; x80cc uses `-O2` and `-O3` with `--target=test`.",
+        "Cycles exclude each ROM's measured startup and shutdown, plus the remaining",
+        "`k_none` entry overhead. Extra image bytes are measured relative to each",
+        "compiler and optimization level's `k_none` image and include kernel-specific data and padding.",
         "Checksums are the expected 16-bit values in HL. Recursive `k_fib` is excluded.",
-        "",
-        "| Kernel | v6clang ROM / cycles | x80cc image / cycles | V6/x80 | Expected HL |",
-        "|---|---:|---:|---:|---:|",
     ]
     measured = {}
+    baseline_sizes = {}
     with TemporaryDirectory(dir=BUILD) as directory:
         work = Path(directory)
         # Keep every non-recursive function in the same translation unit;
@@ -417,53 +567,194 @@ def run_x80_kernels() -> tuple[list[str], bool]:
             return lines[:2] + [message, ""], True
         v6_source = work / "kernels-v6.c"
         v6_source.write_text(adapted, encoding="utf-8")
-        compilers = [("v6clang", V6CLANG_CLANG, v6_source)]
-        if have_x80:
-            compilers.append(("x80cc", x80, x80_source))
-        for name, compiler, source in compilers:
+        compilers = [("V6CLANG -O2", V6CLANG_CLANG, v6_source, False, "-O2")]
+        if x80 is not None:
+            compilers.extend((f"x80cc {opt}", x80, x80_source, True, opt) for opt in ("-O2", "-O3"))
+        for name, compiler, source, is_x80, opt in compilers:
             baseline = None
-            for kernel in KERNEL_CHECKSUMS:
+            for kernel, expected in KERNEL_CHECKSUMS.items():
                 try:
-                    size, cycles = measure_kernel(compiler, source, kernel, name == "x80cc", work)
+                    size, cycles, _ = measure_kernel(
+                        compiler, source, kernel, expected, is_x80, work, x80_opt=opt)
                     if kernel == "k_none":
                         baseline = cycles
+                        baseline_sizes[name] = size
                         continue
                     if baseline is None or cycles < baseline:
                         raise RuntimeError("invalid or missing k_none baseline")
-                    measured[name, kernel] = (size, cycles - baseline)
+                    measured[name, kernel] = (size - baseline_sizes[name], cycles - baseline)
                 except (OSError, RuntimeError, subprocess.TimeoutExpired) as exc:
                     print(f"  {name} {kernel}: FAIL: {exc}", file=sys.stderr)
                     fail = True
                     if kernel == "k_none":
                         break
 
+    if baseline_sizes:
+        sizes = ", ".join(f"{name}: {size} B" for name, size in baseline_sizes.items())
+        lines.extend(["", f"Subtracted `k_none` image sizes: {sizes}."])
+    lines.extend([
+        "",
+        "| Kernel | V6CLANG -O2 bytes / cycles | x80cc -O2 bytes / cycles | x80cc -O3 bytes / cycles | V6/x80 -O3 | Expected HL |",
+        "|---|---:|---:|---:|---:|---:|",
+    ])
     ratios = []
     for kernel, checksum in KERNEL_CHECKSUMS.items():
         if kernel == "k_none":
             continue
         cells = []
-        for name in ("v6clang", "x80cc"):
+        for name in ("V6CLANG -O2", "x80cc -O2", "x80cc -O3"):
             result = measured.get((name, kernel))
             if result is None:
-                cells.append("SKIPPED" if name == "x80cc" and not have_x80 else "FAIL")
+                cells.append("SKIPPED" if name.startswith("x80cc") and not have_x80 else "FAIL")
             else:
                 size, cycles = result
                 cells.append(f"{size} B / {f'{cycles:,}' if cycles else 'folded'}")
-        v6 = measured.get(("v6clang", kernel))
-        ref = measured.get(("x80cc", kernel))
+        v6 = measured.get(("V6CLANG -O2", kernel))
+        ref = measured.get(("x80cc -O3", kernel))
         ratio = "-"
         if v6 and ref and v6[1] and ref[1]:
             ratios.append(v6[1] / ref[1])
             ratio = f"{ratios[-1]:.2f}x"
-        row = f"| {kernel} | {cells[0]} | {cells[1]} | {ratio} | `0x{checksum:04X}` |"
+        row = f"| {kernel} | {' | '.join(cells)} | {ratio} | `0x{checksum:04X}` |"
         lines.append(row)
         print(row)
     if ratios:
-        summary = (f"**Geometric mean V6/x80: {geometric_mean(ratios):.3f}x** "
+        summary = (f"**Geometric mean V6CLANG -O2 / x80cc -O3: {geometric_mean(ratios):.3f}x** "
                    f"across {len(ratios)} kernels timed on both compilers "
                    "(excluding compile-time-folded results).")
         lines.extend(["", summary])
         print(f"\n{summary}")
+    return lines + [""], fail
+
+
+def pack_lz4_block(data: bytes) -> bytes:
+    """Encode an LZ4 block with a greedy four-byte match finder."""
+    out = bytearray()
+    seen = {}
+    anchor = pos = 0
+
+    def length_bytes(length: int) -> None:
+        if length >= 15:
+            groups, tail = divmod(length - 15, 255)
+            out.extend(b"\xff" * groups)
+            out.append(tail)
+
+    def emit_literals(end: int, match: int = 0) -> None:
+        literals = end - anchor
+        out.append((min(literals, 15) << 4) | min(match, 15))
+        length_bytes(literals)
+        out.extend(data[anchor:end])
+
+    while pos <= len(data) - 12:
+        key = data[pos:pos + 4]
+        previous = seen.get(key)
+        seen[key] = pos
+        if previous is None:
+            pos += 1
+            continue
+        length = 4
+        while pos + length < len(data) - 5 and data[previous + length] == data[pos + length]:
+            length += 1
+        emit_literals(pos, length - 4)
+        out.extend((pos - previous).to_bytes(2, "little"))
+        length_bytes(length - 4)
+        pos += length
+        anchor = pos
+    emit_literals(len(data))
+    return bytes(out)
+
+
+def lz4_fixture() -> list[bytes]:
+    # Four 16 KiB banks of 8x8, 8-bit textured tiles. The tile map reuses
+    # tiles in a different order rather than appending unreferenced padding.
+    rng = random.Random(8080)
+    banks = []
+    for _ in range(4):
+        tiles = [
+            bytes((tile * 11 + (i // 8) * 7 + rng.getrandbits(5)) & 255 for i in range(64))
+            for tile in range(136)
+        ]
+        tiles[:6] = [bytes([16]) * 64] * 6
+        banks.append(b"".join(tiles + [tiles[(i * 13) % len(tiles)] for i in range(120)]))
+    return banks
+
+
+def write_payload(header, name: str, data: bytes) -> None:
+    header.write(f"static const unsigned char {name}[] = {{\n")
+    for pos in range(0, len(data), 24):
+        header.write(",".join(str(byte) for byte in data[pos:pos + 24]) + ",\n")
+    header.write("};\n")
+
+
+def run_decompression_benchmarks(x80: Path | None) -> tuple[list[str], bool]:
+    blocks = lz4_fixture()
+    packed = [pack_lz4_block(block) for block in blocks]
+    packed_size = sum(map(len, packed))
+    jpeg = (SRC / "jpeg_scene.jpg").read_bytes()
+    screen = bytes(int(c, 16) for c in (SRC / "jpeg_colors.txt").read_text(encoding="ascii")
+                   if not c.isspace())
+    lines = [
+        "## Decompression workloads", "",
+        f"- **LZ4 RAM-disk unpacker:** {packed_size:,} packed bytes to 65,536 bytes "
+        "across four banks, checked byte for byte.",
+        f"- **Fixed-point JPEG renderer:** {len(jpeg):,} packed bytes to a centered 48×32 "
+        "picture using all four screen planes. The screenshot must match the hardware "
+        "palette for every pixel, and at least 95% of the indices must match the FFmpeg reference.",
+        "",
+        "V6CLANG runs at `-O2`; x80cc uses `-O3 --target=test`.",
+        "Full ROM includes packed data. Executable code includes startup and linked routines, "
+        "but excludes data. Cycles exclude startup, shutdown and entry overhead; "
+        "JPEG cycles include display setup and raster settling.",
+        "",
+        "| Workload | Compiler | Full ROM | Executable code | Cycles | Output check |",
+        "|---|---|---:|---:|---:|---|",
+    ]
+    fail = False
+    with TemporaryDirectory(dir=BUILD) as directory:
+        work = Path(directory)
+        for name in ("lz4_unpack.c", "jpeg_unpack.c"):
+            (work / name).write_bytes((SRC / name).read_bytes())
+        with (work / "lz4_payload.h").open("w", encoding="ascii") as header:
+            for bank, data in enumerate(packed):
+                write_payload(header, f"block_{bank}", data)
+            header.write("static const unsigned char *const lz4_blocks[] = "
+                         "{block_0, block_1, block_2, block_3};\n")
+            sizes = ", ".join(str(len(data)) for data in packed)
+            header.write(f"static const unsigned lz4_sizes[] = {{{sizes}}};\n")
+        with (work / "jpeg_payload.h").open("w", encoding="ascii") as header:
+            write_payload(header, "jpeg_data", jpeg)
+        for workload, stem, ramdisk, picture in (
+                ("LZ4 RAM-disk unpacker", "lz4_unpack", blocks, None),
+                ("Fixed-point JPEG renderer", "jpeg_unpack", None, screen)):
+            source = work / f"{stem}.c"
+            for name, compiler in (("V6CLANG", V6CLANG_CLANG), ("x80cc", x80)):
+                prefix = f"| {workload} | {name} |"
+                if compiler is None:
+                    row = f"{prefix} - | - | - | SKIPPED (toolchain unavailable) |"
+                    fail |= bool(os.environ.get("X80CC"))
+                else:
+                    try:
+                        is_x80 = name == "x80cc"
+                        video = picture is not None
+                        opt = "O3" if is_x80 else "O2"
+                        rom = BUILD / f"{name.lower()}_{stem}_{opt}.rom"
+                        _, baseline, _ = measure_kernel(
+                            compiler, source, "k_none", 0, is_x80, work, video=video)
+                        size, cycles, code = measure_kernel(
+                            compiler, source, f"k_{stem}", 0, is_x80, work,
+                            blocks=ramdisk, screen=picture, video=video, keep_rom_as=rom)
+                        if code is None or cycles <= baseline:
+                            raise RuntimeError("missing code size or invalid cycle count")
+                        if video:
+                            (BUILD / f"jpeg-{name.lower()}.bmp").write_bytes(
+                                (work / f"k_{stem}.bmp").read_bytes())
+                        row = f"{prefix} {size:,} B | {code:,} B | {cycles - baseline:,} | PASS |"
+                    except (OSError, RuntimeError, subprocess.TimeoutExpired) as exc:
+                        print(f"  {name} {workload}: FAIL: {exc}", file=sys.stderr)
+                        row = f"{prefix} - | - | - | FAIL |"
+                        fail = True
+                lines.append(row)
+                print(row)
     return lines + [""], fail
 
 
@@ -604,8 +895,11 @@ def main() -> int:
     lines.append("")
     runtime_lines, runtime_failed = run_runtime_benchmarks(args.verbose)
     lines.extend(runtime_lines)
-    kernel_lines, kernel_failed = run_x80_kernels()
+    x80 = find_x80cc()
+    kernel_lines, kernel_failed = run_x80_kernels(x80)
     lines.extend(kernel_lines)
+    decompression_lines, decompression_failed = run_decompression_benchmarks(x80)
+    lines.extend(decompression_lines)
     lines.append("## Reproducing")
     lines.append("")
     lines.append("```")
@@ -615,7 +909,7 @@ def main() -> int:
     REPORT.write_text("\n".join(lines), encoding="utf-8")
     print(f"\nWrote {REPORT}")
 
-    return 1 if fail or runtime_failed or kernel_failed else 0
+    return 1 if fail or runtime_failed or kernel_failed or decompression_failed else 0
 
 
 if __name__ == "__main__":

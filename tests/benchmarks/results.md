@@ -34,29 +34,53 @@ All compilers produced the same checksum byte per program (`bsort`=0x98, `sieve`
 
 ## x80cc comparison kernels
 
-Both toolchains run at `-O2`; x80cc uses `--target=test -fno-localise -fno-eval-loops`.
-Each ROM's empty-main probe removes its own
-startup and shutdown cost; `k_none` removes the remaining entry overhead.
+Local x80cc: `x80cc 0.13.0 (r2907) -- C23 compiler for the Intel 8080 / Zilog Z80 family`.
+
+V6CLANG runs at `-O2`; x80cc uses `-O2` and `-O3` with `--target=test`.
+Cycles exclude each ROM's measured startup and shutdown, plus the remaining
+`k_none` entry overhead. Extra image bytes are measured relative to each
+compiler and optimization level's `k_none` image and include kernel-specific data and padding.
 Checksums are the expected 16-bit values in HL. Recursive `k_fib` is excluded.
 
-| Kernel | v6clang ROM / cycles | x80cc image / cycles | V6/x80 | Expected HL |
-|---|---:|---:|---:|---:|
-| k_sum | 35 B / folded | 241 B / 7,232 | - | `0x4E84` |
-| k_fill | 66 B / 24,636 | 263 B / 30,840 | 0.80x | `0x7F80` |
-| k_bytes | 86 B / 21,308 | 267 B / 24,468 | 0.87x | `0x005A` |
-| k_crc | 87 B / 38,008 | 273 B / 44,472 | 0.85x | `0x0000` |
-| k_sort | 254 B / 183,456 | 496 B / 192,784 | 0.95x | `0x06A0` |
-| k_sieve | 161 B / 284,676 | 323 B / 291,188 | 0.98x | `0x00AC` |
-| k_string | 164 B / 60,156 | 329 B / 87,968 | 0.68x | `0x2310` |
-| k_muldiv | 35 B / folded | 696 B / 221,200 | - | `0xE5E1` |
-| k_struct | 131 B / 8,264 | 361 B / 11,692 | 0.71x | `0xFF90` |
-| k_calls | 80 B / 24,656 | 291 B / 32,116 | 0.77x | `0x27B6` |
-| k_long | 35 B / folded | 652 B / 67,604 | - | `0xB2E8` |
-| k_memset | 126 B / 32,268 | 279 B / 52,016 | 0.62x | `0x0855` |
-| k_columns | 137 B / 174,224 | 327 B / 196,308 | 0.89x | `0x1E00` |
-| k_bits | 192 B / 104,012 | 340 B / 118,400 | 0.88x | `0xCD14` |
+Subtracted `k_none` image sizes: V6CLANG -O2: 35 B, x80cc -O2: 252 B, x80cc -O3: 244 B.
 
-**Geometric mean V6/x80: 0.811x** across 11 kernels timed on both compilers (excluding compile-time-folded results).
+| Kernel | V6CLANG -O2 bytes / cycles | x80cc -O2 bytes / cycles | x80cc -O3 bytes / cycles | V6/x80 -O3 | Expected HL |
+|---|---:|---:|---:|---:|---:|
+| k_sum | 0 B / folded | 0 B / folded | 0 B / folded | - | `0x4E84` |
+| k_fill | 31 B / 24,636 | 36 B / 30,840 | 36 B / 30,840 | 0.80x | `0x7F80` |
+| k_bytes | 51 B / 21,308 | 40 B / 24,468 | 60 B / 22,036 | 0.97x | `0x005A` |
+| k_crc | 52 B / 38,008 | 46 B / 44,472 | 46 B / 42,680 | 0.89x | `0x0000` |
+| k_sort | 219 B / 183,456 | 269 B / 192,784 | 213 B / 179,472 | 1.02x | `0x06A0` |
+| k_sieve | 126 B / 284,676 | 96 B / 291,188 | 96 B / 291,188 | 0.98x | `0x00AC` |
+| k_string | 129 B / 60,156 | 0 B / folded | 0 B / folded | - | `0x2310` |
+| k_muldiv | 0 B / folded | 0 B / folded | 0 B / folded | - | `0xE5E1` |
+| k_struct | 96 B / 8,264 | 134 B / 11,692 | 134 B / 11,692 | 0.71x | `0xFF90` |
+| k_calls | 45 B / 24,656 | 0 B / folded | 0 B / folded | - | `0x27B6` |
+| k_long | 0 B / folded | 0 B / folded | 0 B / folded | - | `0xB2E8` |
+| k_memset | 91 B / 32,268 | 55 B / 52,056 | 55 B / 52,056 | 0.62x | `0x0855` |
+| k_columns | 102 B / 174,224 | 100 B / 196,308 | 100 B / 196,308 | 0.89x | `0x1E00` |
+| k_bits | 157 B / 104,012 | 113 B / 118,400 | 113 B / 118,400 | 0.88x | `0xCD14` |
+| k_strings | 394 B / 299,580 | 237 B / 191,812 | 320 B / 194,884 | 1.54x | `0xFF4E` |
+| k_structs | 545 B / 107,472 | 339 B / 104,232 | 366 B / 89,052 | 1.21x | `0xE82A` |
+| k_longs | 318 B / 94,232 | 233 B / 63,356 | 254 B / 63,328 | 1.49x | `0x6353` |
+| k_pressure | 497 B / 64,340 | 371 B / 48,032 | 371 B / 48,032 | 1.34x | `0x20C7` |
+
+**Geometric mean V6CLANG -O2 / x80cc -O3: 0.989x** across 13 kernels timed on both compilers (excluding compile-time-folded results).
+
+## Decompression workloads
+
+- **LZ4 RAM-disk unpacker:** 35,378 packed bytes to 65,536 bytes across four banks, checked byte for byte.
+- **Fixed-point JPEG renderer:** 1,500 packed bytes to a centered 48×32 picture using all four screen planes. The screenshot must match the hardware palette for every pixel, and at least 95% of the indices must match the FFmpeg reference.
+
+V6CLANG runs at `-O2`; x80cc uses `-O3 --target=test`.
+Full ROM includes packed data. Executable code includes startup and linked routines, but excludes data. Cycles exclude startup, shutdown and entry overhead; JPEG cycles include display setup and raster settling.
+
+| Workload | Compiler | Full ROM | Executable code | Cycles | Output check |
+|---|---|---:|---:|---:|---|
+| LZ4 RAM-disk unpacker | V6CLANG | 36,039 B | 645 B | 7,163,160 | PASS |
+| LZ4 RAM-disk unpacker | x80cc | 35,981 B | 585 B | 7,415,772 | PASS |
+| Fixed-point JPEG renderer | V6CLANG | 4,773 B | 3,129 B | 144,380,364 | PASS |
+| Fixed-point JPEG renderer | x80cc | 5,346 B | 3,700 B | 91,712,924 | PASS |
 
 ## Reproducing
 
