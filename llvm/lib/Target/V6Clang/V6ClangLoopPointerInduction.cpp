@@ -465,6 +465,57 @@ static void reverseField(Loop *L, GetElementPtrInst *GEP) {
   Xor->eraseFromParent();
 }
 
+struct PageAccess {
+  Use *Pointer;
+  PHINode *Cursor;
+  unsigned Address;
+};
+
+static void collectPageOffsets(Loop *L, ScalarEvolution &SE,
+                               SmallVectorImpl<PageAccess> &Pages) {
+  auto *Body = L->getHeader();
+  if (L->getNumBlocks() != 1 || !L->getLoopPreheader())
+    return;
+  const DataLayout &DL = Body->getModule()->getDataLayout();
+  for (PHINode &Cursor : Body->phis()) {
+    if (!Cursor.getType()->isPointerTy() || DL.isNonIntegralPointerType(Cursor.getType()) ||
+        DL.getPointerTypeSizeInBits(Cursor.getType()) != 16 ||
+        DL.getIndexTypeSizeInBits(Cursor.getType()) != 16)
+      continue;
+    SmallVector<PageAccess, 4> Fields;
+    for (Instruction &Inst : *Body) {
+      if (!isa<LoadInst, StoreInst>(Inst))
+        continue;
+      auto &Pointer = Inst.getOperandUse(isa<LoadInst>(Inst) ? 0 : 1);
+      if (Pointer->getType() != Cursor.getType())
+        continue;
+      APInt Offset(16, 0);
+      Value *Base = Pointer->stripAndAccumulateConstantOffsets(DL, Offset, true);
+      if (Base == &Cursor && !Offset.isZero() && Offset.isAligned(Align(256)))
+        Fields.push_back({&Pointer, &Cursor, unsigned(Offset.getZExtValue())});
+    }
+    if (Fields.size() < 2)
+      continue;
+    auto *Word = Type::getInt16Ty(Body->getContext());
+    auto *Address = SE.getPtrToIntExpr(SE.getSCEVAtScope(&Cursor, L), Word);
+    unsigned First = SE.getUnsignedRangeMin(Address).getZExtValue() >> 8;
+    if (First != (SE.getUnsignedRangeMax(Address).getZExtValue() >> 8))
+      continue;
+    for (auto Field : Fields) {
+      Field.Address += First << 8;
+      Pages.push_back(Field);
+    }
+  }
+}
+
+static void materializePage(PageAccess Field) {
+  IRBuilder<> Builder(cast<Instruction>(Field.Pointer->getUser()));
+  auto *Low = Builder.CreatePtrToInt(Field.Cursor, Builder.getInt8Ty());
+  auto *Address = Builder.CreateOr(Builder.CreateZExt(Low, Builder.getInt16Ty()),
+                                   Builder.getInt16(Field.Address));
+  Field.Pointer->set(Builder.CreateIntToPtr(Address, Field.Cursor->getType()));
+}
+
 bool V6ClangLoopPointerInduction::runOnFunction(Function &F) {
   if (DisableLoopPointerInduction)
     return false;
@@ -473,8 +524,11 @@ bool V6ClangLoopPointerInduction::runOnFunction(Function &F) {
   auto &SE = getAnalysis<ScalarEvolutionWrapperPass>().getSE();
   DistanceCandidates.clear();
   SmallVector<Loop *, 4> ShortCounts;
+  SmallVector<PageAccess, 8> Pages;
   SmallVector<std::pair<Loop *, GetElementPtrInst *>, 4> ReverseFields;
   for (Loop *L : LI.getLoopsInPreorder()) {
+    if (!F.hasOptNone())
+      collectPageOffsets(L, SE, Pages);
     if (!F.hasOptNone() && canCountDown(L, SE))
       ShortCounts.push_back(L);
     if (!F.hasOptNone() && !F.hasOptSize())
@@ -528,7 +582,9 @@ bool V6ClangLoopPointerInduction::runOnFunction(Function &F) {
       DistanceCandidates.insert(IV);
   }
 
-  bool Changed = !ReverseFields.empty() || !ShortCounts.empty();
+  bool Changed = !ReverseFields.empty() || !ShortCounts.empty() || !Pages.empty();
+  for (auto Field : Pages)
+    materializePage(Field);
   for (auto [L, Field] : ReverseFields)
     reverseField(L, Field);
   for (Loop *L : ShortCounts)
@@ -772,20 +828,129 @@ static bool convertLengthScan(Loop *L, PHINode *IV, GetElementPtrInst *Addr) {
   return true;
 }
 
+static bool narrowMaskedState(Loop *L) {
+  auto *Header = L->getHeader();
+  auto *Latch = L->getLoopLatch();
+  if (Header == Latch || Header->getParent()->hasOptNone())
+    return false;
+  for (PHINode &State : Header->phis()) {
+    if (!State.getType()->isIntegerTy(16) || State.getNumIncomingValues() != 2)
+      continue;
+    auto *Join = dyn_cast<PHINode>(State.getIncomingValueForBlock(Latch));
+    if (!Join || Join->getParent() != Latch || !Join->hasOneUse() ||
+      Join->getNumIncomingValues() != 2 ||
+      Join->getIncomingBlock(0) == Join->getIncomingBlock(1) ||
+        !llvm::all_of(Join->incoming_values(), [](Value *Input) {
+          return !isa<InvokeInst, CallBrInst>(Input);
+        }))
+      continue;
+    IRBuilder<> Init(L->getLoopPreheader()->getTerminator());
+    auto *Byte = Init.getInt8Ty();
+    if (!llvm::all_of(State.users(), [&](User *Use) {
+             if (isa<TruncInst>(Use))
+               return Use->getType() == Byte;
+             auto *Op = dyn_cast<BinaryOperator>(Use);
+             return Op && Op->getOpcode() == Instruction::And &&
+               isa<ConstantInt>(Op->getOperand(1)) &&
+               cast<ConstantInt>(Op->getOperand(1))->getValue().isIntN(8);
+        }))
+      continue;
+    auto *Small = PHINode::Create(Byte, 2, "byte.state", &State);
+    auto *Merged = PHINode::Create(Byte, Join->getNumIncomingValues(), "byte.next", Join);
+    Small->addIncoming(Init.CreateTrunc(State.getIncomingValueForBlock(L->getLoopPreheader()), Byte),
+                       L->getLoopPreheader());
+    Small->addIncoming(Merged, Latch);
+    for (unsigned Idx = 0; Idx != Join->getNumIncomingValues(); ++Idx) {
+      auto *Pred = Join->getIncomingBlock(Idx);
+      IRBuilder<> Builder(Pred->getTerminator());
+      Merged->addIncoming(Builder.CreateTrunc(Join->getIncomingValue(Idx), Byte), Pred);
+    }
+    IRBuilder<> Builder(Header, Header->getFirstInsertionPt());
+    for (User *Use : make_early_inc_range(State.users())) {
+      auto *Mask = dyn_cast<BinaryOperator>(Use);
+      if (!Mask)
+        continue;
+      for (User *Consumer : make_early_inc_range(Mask->users())) {
+        if (auto *Cmp = dyn_cast<ICmpInst>(Consumer)) {
+          if (Cmp->isEquality() && Cmp->getOperand(1) == Builder.getInt16(0)) {
+            IRBuilder<> Test(Cmp);
+            auto *Bits = Test.CreateAnd(Small, Test.CreateTrunc(Mask->getOperand(1), Byte));
+            Cmp->replaceAllUsesWith(Test.CreateICmp(Cmp->getPredicate(), Bits, Test.getInt8(0)));
+            Cmp->eraseFromParent();
+          }
+          continue;
+        }
+        auto *Shift = dyn_cast<BinaryOperator>(Consumer);
+        if (!Shift || Mask->getOperand(1) != Builder.getInt16(255) ||
+            Shift->getOpcode() != Instruction::LShr ||
+            Shift->getOperand(1) != Builder.getInt16(7) || !Shift->hasOneUse())
+          continue;
+        auto *Result = dyn_cast<TruncInst>(*Shift->user_begin());
+        if (!Result || Result->getType() != Byte)
+          continue;
+        IRBuilder<> Extract(Result);
+        Result->replaceAllUsesWith(Extract.CreateLShr(Small, 7));
+        Result->eraseFromParent();
+        Shift->eraseFromParent();
+      }
+    }
+    State.replaceAllUsesWith(Builder.CreateZExt(Small, State.getType()));
+    State.eraseFromParent();
+    Join->eraseFromParent();
+    return true;
+  }
+  return false;
+}
+
+static bool reverseUnusedIndex(Loop *L) {
+  auto *Body = L->getHeader();
+  auto *Br = dyn_cast<BranchInst>(Body->getTerminator());
+  if (L->getNumBlocks() != 1 || !Br || !Br->isConditional() ||
+      Br->getSuccessor(0) != Body || Br->getSuccessor(1) == Body ||
+      Body->getParent()->hasOptNone() || Body->getParent()->hasOptSize() ||
+      std::distance(Body->phis().begin(), Body->phis().end()) < 3 ||
+      !llvm::any_of(Body->phis(), [](PHINode &PN) { return PN.getType()->isPointerTy(); }))
+    return false;
+  auto *Cmp = dyn_cast<ICmpInst>(Br->getCondition());
+  if (!Cmp || !Cmp->hasOneUse() || Cmp->getPredicate() != ICmpInst::ICMP_ULT)
+    return false;
+  Value *Limit = Cmp->getOperand(1);
+  auto *Next = dyn_cast<BinaryOperator>(Cmp->getOperand(0));
+  if (!Next || isa<Constant>(Limit) || !Limit->getType()->isIntegerTy(16) ||
+      !L->isLoopInvariant(Limit) ||
+      Next->getOpcode() != Instruction::Add || !Next->hasNUses(2) ||
+      !PatternMatch::match(Next->getOperand(1), PatternMatch::m_One()))
+    return false;
+  auto *Index = dyn_cast<PHINode>(Next->getOperand(0));
+  auto *Pre = L->getLoopPreheader();
+  if (!Index || Index->getParent() != Body || !Index->hasOneUse() ||
+      Index->getIncomingValueForBlock(Body) != Next ||
+      !PatternMatch::match(Index->getIncomingValueForBlock(Pre), PatternMatch::m_Zero()))
+    return false;
+  IRBuilder<> Init(Pre->getTerminator());
+  Index->setIncomingValueForBlock(Pre, Init.CreateBinaryIntrinsic(
+      Intrinsic::umax, Init.CreateFreeze(Limit), Init.getInt16(1)));
+  Next->dropPoisonGeneratingFlags();
+  Next->setOperand(1, Init.getInt16(-1));
+  Cmp->setPredicate(ICmpInst::ICMP_NE);
+  Cmp->setOperand(1, Init.getInt16(0));
+  return true;
+}
+
 bool V6ClangLoopPointerInduction::processLoop(Loop *L) {
 
   if (!L->getLoopPreheader() || !L->getLoopLatch())
     return false;
   if (splitCountdown(L))
     return true;
-  bool Changed = false;
+  bool Changed = narrowMaskedState(L);
   if (L->isInnermost() && !L->getHeader()->getParent()->hasOptNone())
     Changed |= simplifyPointerSteps(L);
 
   Value *Step;
   PHINode *CounterIV = findCounterIV(L, Step);
   if (!CounterIV)
-    return Changed;
+    return reverseUnusedIndex(L) || Changed;
 
   // In an outer loop a new pointer competes with all inner live ranges.
   // Require one address-only index and no other word-sized recurrence.
@@ -819,7 +984,7 @@ bool V6ClangLoopPointerInduction::processLoop(Loop *L) {
   }
 
   if (GEPs.empty())
-    return Changed;
+    return reverseUnusedIndex(L) || Changed;
   if (!L->getSubLoops().empty() && GEPs.front()->getParent() != L->getHeader())
     return false;
 
@@ -851,10 +1016,11 @@ bool V6ClangLoopPointerInduction::processLoop(Loop *L) {
   }
 
   // Try to eliminate the counter IV by rewriting the exit condition.
-  if (Changed && FirstPtrPhi)
-    rewriteExitCondition(L, CounterIV, Step, FirstPtrPhi, FirstPtrBase);
+  if (Changed && FirstPtrPhi &&
+      rewriteExitCondition(L, CounterIV, Step, FirstPtrPhi, FirstPtrBase))
+    return true;
 
-  return Changed;
+  return reverseUnusedIndex(L) || Changed;
 }
 
 FunctionPass *llvm::createV6ClangLoopPointerInductionPass() {

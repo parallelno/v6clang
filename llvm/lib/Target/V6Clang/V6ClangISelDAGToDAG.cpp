@@ -309,6 +309,12 @@ void V6ClangDAGToDAGISel::Select(SDNode *N) {
     if (!getZeroExtendedByte(Index))
       std::swap(Base, Index);
     SDValue Lo = getZeroExtendedByte(Index);
+    if (!Lo && Index.getOpcode() == ISD::AND &&
+        isa<ConstantSDNode>(Index.getOperand(1)) &&
+        Index.getConstantOperandVal(1) == 255 && isa<ConstantSDNode>(Base) &&
+        !(cast<ConstantSDNode>(Base)->getZExtValue() & 255))
+      Lo = CurDAG->getTargetExtractSubreg(V6Clang::sub_lo, DL, MVT::i8,
+                                         Index.getOperand(0));
     if (!Lo)
       break;
     SDValue Page;
