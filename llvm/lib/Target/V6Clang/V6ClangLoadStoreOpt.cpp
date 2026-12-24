@@ -148,6 +148,8 @@ private:
 } // end anonymous namespace
 
 char V6ClangLoadStoreOpt::ID = 0;
+static RegisterPass<V6ClangLoadStoreOpt> LoadStorePass(
+  DEBUG_TYPE, "V6CLANG Load/Store Optimization", false, false);
 
 HLAddr HLAddr::fromLXI(const MachineInstr &MI) {
   HLAddr A;
@@ -197,6 +199,132 @@ bool V6ClangLoadStoreOpt::clobbersHL(const MachineInstr &MI) {
     if (R == V6Clang::HL || R == V6Clang::H || R == V6Clang::L) return true;
   }
   return false;
+}
+
+static bool cursorBarrier(const MachineInstr &MI) {
+  return MI.isBundled() || MI.isInlineAsm() || MI.isCall() || MI.isTerminator() ||
+         MI.isPosition() || MI.getPreInstrSymbol() || MI.getPostInstrSymbol() ||
+         llvm::any_of(MI.operands(), [](const MachineOperand &Op) {
+           return Op.isRegMask() || (!Op.isReg() && Op.getTargetFlags());
+         });
+}
+
+static bool carryOverwritten(MachineBasicBlock::iterator Pos,
+                             const TargetRegisterInfo *TRI) {
+  auto End = Pos->getParent()->end();
+  for (++Pos; Pos != End; ++Pos) {
+    if (Pos->isTerminator() || Pos->isCall() || Pos->isInlineAsm() || Pos->isBundled() ||
+        Pos->readsRegister(V6Clang::FLAGS, TRI))
+      return false;
+    switch (Pos->getOpcode()) {
+    case V6Clang::DAD:
+    case V6Clang::ADDr:
+    case V6Clang::ADI:
+    case V6Clang::SUBr:
+    case V6Clang::CMPr:
+    case V6Clang::ANI:
+    case V6Clang::ORAr:
+    case V6Clang::XRAr:
+      return true;
+    }
+  }
+  return false;
+}
+
+static bool foldDynamicCursor(MachineBasicBlock &MBB) {
+  const auto &ST = MBB.getParent()->getSubtarget();
+  const auto *TRI = ST.getRegisterInfo();
+  const auto *TII = ST.getInstrInfo();
+  auto Mode = getV6ClangOptMode(*MBB.getParent());
+  Register Base;
+  Register Stride;
+  int StrideValue = 0;
+  int Offset = 0;
+  bool Changed = false;
+  for (auto It = MBB.begin(); It != MBB.end();) {
+    auto Current = It++;
+    auto &MI = *Current;
+    if (cursorBarrier(MI)) {
+      Base = Register();
+      Stride = Register();
+      continue;
+    }
+    if (Stride && MI.modifiesRegister(Stride, TRI))
+      Stride = Register();
+    if (MI.getOpcode() == V6Clang::LXI && MI.getOperand(1).isImm()) {
+      Register Dest = MI.getOperand(0).getReg();
+      if (Dest == V6Clang::BC || Dest == V6Clang::DE) {
+        Stride = Dest;
+        StrideValue = int16_t(MI.getOperand(1).getImm());
+      }
+    }
+    if (It != MBB.end() && !cursorBarrier(*It)) {
+      Register Source;
+      int Target = 0;
+      bool Add = MI.getOpcode() == V6Clang::LXI &&
+                 MI.getOperand(0).getReg() == V6Clang::HL &&
+                 MI.getOperand(1).isImm() && !MI.getOperand(1).getTargetFlags() &&
+                 It->getOpcode() == V6Clang::DAD;
+      if (Add) {
+        Source = It->getOperand(0).getReg();
+        Target = int16_t(MI.getOperand(1).getImm());
+      } else if (MI.getOpcode() == V6Clang::MOVrr && It->getOpcode() == V6Clang::MOVrr) {
+        auto IsCopy = [&](Register High, Register Low) {
+          auto Matches = [](const MachineInstr &Move, Register Dest, Register Src) {
+            return Move.getOperand(0).getReg() == Dest && Move.getOperand(1).getReg() == Src;
+          };
+          return (Matches(MI, V6Clang::H, High) && Matches(*It, V6Clang::L, Low)) ||
+                 (Matches(MI, V6Clang::L, Low) && Matches(*It, V6Clang::H, High));
+        };
+        if (IsCopy(V6Clang::D, V6Clang::E))
+          Source = V6Clang::DE;
+        else if (IsCopy(V6Clang::B, V6Clang::C))
+          Source = V6Clang::BC;
+      }
+      if (Source == V6Clang::BC || Source == V6Clang::DE) {
+        int Delta = int16_t(Target - Offset);
+        int Steps = std::abs(Delta);
+        auto Rebuild = Add ? V6ClangCost::LXI + V6ClangCost::DAD
+                           : V6ClangCost::MOVrr * 2;
+        auto Walk = V6ClangCost::INX * Steps;
+        bool UseStride = Add && Stride && Stride != Base &&
+                         StrideValue == Delta &&
+                         V6ClangCost::DAD.isCheaperThan(Walk, Mode);
+        if (Source == Base && (UseStride || Walk.isCheaperThan(Rebuild, Mode)) &&
+            (!Add || carryOverwritten(It, TRI))) {
+          unsigned Op = Delta < 0 ? V6Clang::DCX : V6Clang::INX;
+          if (UseStride) {
+            BuildMI(MBB, Current, MI.getDebugLoc(), TII->get(V6Clang::DAD))
+                .addReg(Stride);
+          } else {
+            for (int Step = 0; Step < Steps; ++Step)
+              BuildMI(MBB, Current, MI.getDebugLoc(), TII->get(Op), V6Clang::HL)
+                  .addReg(V6Clang::HL);
+          }
+          Current->eraseFromParent();
+          (It++)->eraseFromParent();
+          Changed = true;
+        } else {
+          ++It;
+        }
+        Base = Source;
+        Offset = Target;
+        continue;
+      }
+    }
+    if (!Base)
+      continue;
+    if (MI.getOpcode() == V6Clang::INX || MI.getOpcode() == V6Clang::DCX) {
+      Register Pair = MI.getOperand(0).getReg();
+      int Step = MI.getOpcode() == V6Clang::INX ? 1 : -1;
+      Offset = int16_t(Offset + (Pair == V6Clang::HL ? Step : Pair == Base ? -Step : 0));
+    } else if (MI.getOpcode() == V6Clang::XCHG && Base == V6Clang::DE) {
+      Offset = -Offset;
+    } else if (MI.modifiesRegister(Base, TRI) || MI.modifiesRegister(V6Clang::HL, TRI)) {
+      Base = Register();
+    }
+  }
+  return Changed;
 }
 
 bool V6ClangLoadStoreOpt::foldHLChain(MachineBasicBlock &MBB, unsigned MaxDelta) {
@@ -322,7 +450,8 @@ bool V6ClangLoadStoreOpt::runOnMachineFunction(MachineFunction &MF) {
   unsigned MaxDelta = getMaxDelta(MF);
   bool Changed = false;
   for (MachineBasicBlock &MBB : MF) {
-    bool Local = foldHLChain(MBB, MaxDelta);
+    bool Local = foldDynamicCursor(MBB);
+    Local |= foldHLChain(MBB, MaxDelta);
     Local |= eliminateOverwrittenLoads(MBB);
     if (Local) {
       recomputeLivenessFlags(MBB);
