@@ -35,8 +35,7 @@
 //   * O61 patched immediates (a `MVI r, 0` whose imm byte is self-modified at
 //     runtime, marked by a pre-instr symbol or MO_PATCH_IMM target flag) are
 //     never recorded as Const and never erased.
-//   * Only MOVrr / MVIr are ever erased.  Neither defines FLAGS on the 8080,
-//     so removing a redundant one cannot disturb a pending compare.
+//   * Neither redundant moves nor private patch accesses define FLAGS.
 //   * `ORA A` / `ANA A` write A but preserve its value (A|A == A, A&A == A);
 //     they are treated as non-clobbering so the common `MOV D, A; ORA A`
 //     zero-test prologue does not destroy the A == D equality.
@@ -53,6 +52,7 @@
 #include "llvm/CodeGen/MachineBasicBlock.h"
 #include "llvm/CodeGen/MachineFunctionPass.h"
 #include "llvm/CodeGen/MachineInstr.h"
+#include "llvm/CodeGen/MachineInstrBuilder.h"
 #include "llvm/CodeGen/MachineLoopInfo.h"
 #include "llvm/CodeGen/MachineOperand.h"
 #include "llvm/CodeGen/TargetRegisterInfo.h"
@@ -192,43 +192,87 @@ void V6ClangRegValueForwarding::clobberMask(StateMap &S,
     S.erase(R);
 }
 
-StateMap V6ClangRegValueForwarding::transfer(MachineBasicBlock &MBB,
-                                         const StateMap &In, bool Transform,
-                                         bool &Changed) {
-  StateMap S = In;
-  const MCSymbol *AccSlot = nullptr;
-
+// Patch storage is private to this function. Keep facts local, invalidate
+// on indirect stores and never remove the labelled immediate itself.
+static bool forwardPatchSlots(MachineBasicBlock &MBB,
+                              const TargetRegisterInfo &TRI) {
+  const auto &TII = *MBB.getParent()->getSubtarget().getInstrInfo();
+  const MCSymbol *Acc = nullptr, *HL = nullptr, *DE = nullptr;
+  bool Changed = false;
   for (MachineInstr &MI : llvm::make_early_inc_range(MBB)) {
     if (MI.isDebugInstr())
       continue;
-
     unsigned Op = MI.getOpcode();
-
-    // Only private patched bytes, never ordinary (possibly device) memory.
-    // Keep this fact local: even a store through HL can alias the patch.
-    if ((Op == V6Clang::LDA || Op == V6Clang::STA) &&
+    if (MI.isCall() || MI.isInlineAsm() || MI.isBundled() || MI.isTerminator()) {
+      Acc = HL = DE = nullptr;
+      continue;
+    }
+    if ((Op == V6Clang::LDA || Op == V6Clang::STA ||
+         Op == V6Clang::LHLD || Op == V6Clang::SHLD) &&
+        MI.getNumOperands() == 2 && !MI.getOperand(0).isUndef() &&
         MI.getOperand(1).isMCSymbol() &&
         MI.getOperand(1).getTargetFlags() == V6ClangII::MO_PATCH_IMM &&
         !MI.getPreInstrSymbol() && !MI.getPostInstrSymbol() &&
         MI.memoperands_empty()) {
       const MCSymbol *Slot = MI.getOperand(1).getMCSymbol();
-      if (Slot == AccSlot) {
-        if (Transform) {
-          MI.eraseFromParent();
-          Changed = true;
+      auto &Current = (Op == V6Clang::LDA || Op == V6Clang::STA) ? Acc : HL;
+      if (Slot == Current || (Op == V6Clang::LHLD && Slot == DE)) {
+        if (Slot != Current) {
+          // Two MOVs cost less than LHLD and preserve the source pair.
+          BuildMI(MBB, MI, MI.getDebugLoc(), TII.get(V6Clang::MOVrr), V6Clang::L)
+              .addReg(V6Clang::E);
+          BuildMI(MBB, MI, MI.getDebugLoc(), TII.get(V6Clang::MOVrr), V6Clang::H)
+              .addReg(V6Clang::D);
         }
-        continue;
+        MI.eraseFromParent();
+        Changed = true;
+      } else if (MI.mayStore()) {
+        if (DE == Slot)
+          DE = nullptr;
+        if (HL == Slot)
+          HL = nullptr;
+        if (Acc == Slot)
+          Acc = nullptr;
       }
-      AccSlot = Slot;
-    } else if (Op == V6Clang::MVIr && MI.getOperand(0).getReg() == V6Clang::A &&
-               MI.getOperand(1).getTargetFlags() == V6ClangII::MO_PATCH_IMM) {
-      // Executing the patched MVI reads the slot itself. Keep its label
-      // and instruction, but a subsequent LDA of that byte is redundant.
-      AccSlot = MI.getPreInstrSymbol();
-    } else if (MI.mayStore() || MI.isCall() || MI.isInlineAsm() ||
-               MI.hasUnmodeledSideEffects() || MI.modifiesRegister(V6Clang::A, TRI)) {
-      AccSlot = nullptr;
+      Current = Slot;
+      continue;
     }
+    if (Op == V6Clang::XCHG && MI.getNumOperands() == 4) {
+      for (const MachineOperand &MO : MI.operands())
+        if (MO.isReg() && MO.isUse() && MO.isUndef())
+          (MO.getReg() == V6Clang::HL ? HL : DE) = nullptr;
+      std::swap(HL, DE);
+      continue;
+    }
+    if (MI.mayStore() ||
+        (MI.hasUnmodeledSideEffects() && Op != V6Clang::MOVrr)) {
+      Acc = HL = DE = nullptr;
+      continue;
+    }
+    const MCSymbol *Site = nullptr;
+    if ((Op == V6Clang::MVIr || Op == V6Clang::LXI) &&
+        MI.getOperand(1).isImm() &&
+        MI.getOperand(1).getTargetFlags() == V6ClangII::MO_PATCH_IMM)
+      Site = MI.getPreInstrSymbol();
+    if (MI.modifiesRegister(V6Clang::A, &TRI))
+      Acc = Op == V6Clang::MVIr ? Site : nullptr;
+    if (MI.modifiesRegister(V6Clang::HL, &TRI))
+      HL = Op == V6Clang::LXI ? Site : nullptr;
+    if (MI.modifiesRegister(V6Clang::DE, &TRI))
+      DE = Op == V6Clang::LXI ? Site : nullptr;
+  }
+  return Changed;
+}
+
+StateMap V6ClangRegValueForwarding::transfer(MachineBasicBlock &MBB,
+                                         const StateMap &In, bool Transform,
+                                         bool &Changed) {
+  StateMap S = In;
+  for (MachineInstr &MI : llvm::make_early_inc_range(MBB)) {
+    if (MI.isDebugInstr())
+      continue;
+
+    unsigned Op = MI.getOpcode();
 
     // --- Redundant register-to-register move ---------------------------
     if (Op == V6Clang::MOVrr) {
@@ -385,6 +429,13 @@ bool V6ClangRegValueForwarding::runOnMachineFunction(MachineFunction &MF) {
 
   TRI = MF.getSubtarget().getRegisterInfo();
 
+  bool Changed = false;
+  for (MachineBasicBlock &MBB : MF)
+    if (forwardPatchSlots(MBB, *TRI)) {
+      recomputeLivenessFlags(MBB);
+      Changed = true;
+    }
+
   // Per-block in/out states, keyed by MBB number.
   DenseMap<unsigned, StateMap> InState, OutState;
   DenseMap<unsigned, bool> Computed;
@@ -436,7 +487,6 @@ bool V6ClangRegValueForwarding::runOnMachineFunction(MachineFunction &MF) {
   }
 
   // Final transform pass: erase redundant moves using the converged In states.
-  bool Changed = false;
   for (MachineBasicBlock &MBB : MF) {
     const StateMap &In = InState[MBB.getNumber()];
     bool BlockChanged = false;

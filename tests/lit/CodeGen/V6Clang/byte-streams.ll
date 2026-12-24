@@ -1,5 +1,6 @@
 ; RUN: llc -march=v6clang -O2 -verify-machineinstrs < %s | FileCheck %s
-; RUN: llc -mtriple=i8080-unknown-v6clang -start-after=virtregrewriter %S/Inputs/patch-byte.mir -o - | FileCheck %S/Inputs/patch-byte.mir
+; RUN: llc -mtriple=i8080-unknown-v6clang -start-after=virtregrewriter -v6clang-disable-spill-forwarding %S/Inputs/patch-byte.mir -o - | FileCheck %S/Inputs/patch-byte.mir
+; RUN: llc -mtriple=i8080-unknown-v6clang -start-after=virtregrewriter %S/Inputs/patch-byte.mir -o - | FileCheck %S/Inputs/patch-byte.mir --check-prefix=FORWARD
 ; RUN: llc -mtriple=i8080-unknown-v6clang -start-after=block-placement -verify-machineinstrs %S/Inputs/loop-constants.mir -o - | FileCheck %S/Inputs/loop-constants.mir
 
 target triple = "i8080-unknown-v6clang"

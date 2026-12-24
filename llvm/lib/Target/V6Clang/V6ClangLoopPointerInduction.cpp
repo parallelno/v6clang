@@ -28,6 +28,7 @@
 #include "V6Clang.h"
 #include "llvm/Analysis/LoopInfo.h"
 #include "llvm/Analysis/ScalarEvolution.h"
+#include "llvm/IR/DataLayout.h"
 #include "llvm/IR/Dominators.h"
 #include "llvm/IR/Function.h"
 #include "llvm/IR/IRBuilder.h"
@@ -345,6 +346,125 @@ bool V6ClangLoopPointerInduction::rewriteExitCondition(
   return true;
 }
 
+// A do-while ordered comparison executes once even for a zero bound.
+// Only use a wrapping byte countdown when entry excludes that case.
+static bool canCountDown(Loop *L, ScalarEvolution &SE) {
+  auto *Latch = L->getLoopLatch();
+  auto *Pre = L->getLoopPreheader();
+  if (!Latch || !Pre || !L->isInnermost())
+    return false;
+  auto *Br = dyn_cast<BranchInst>(Latch->getTerminator());
+  if (!Br || !Br->isConditional() || Br->getSuccessor(0) != L->getHeader() ||
+      !L->isLoopExiting(Latch))
+    return false;
+  auto *Cmp = dyn_cast<ICmpInst>(Br->getCondition());
+  if (!Cmp || !Cmp->hasOneUse() || Cmp->getPredicate() != ICmpInst::ICMP_ULT)
+    return false;
+  auto *Inc = dyn_cast<BinaryOperator>(Cmp->getOperand(0));
+  Value *Limit = Cmp->getOperand(1);
+  if (!Inc || !Inc->getType()->isIntegerTy(16) || !Inc->hasNUses(2) ||
+      Inc->getOpcode() != Instruction::Add ||
+      !PatternMatch::match(Inc->getOperand(1), PatternMatch::m_One()) ||
+      !L->isLoopInvariant(Limit))
+    return false;
+  auto *IV = dyn_cast<PHINode>(Inc->getOperand(0));
+  if (!IV || IV->getParent() != L->getHeader() || !IV->hasOneUse() ||
+      IV->getIncomingValueForBlock(Latch) != Inc ||
+      !PatternMatch::match(IV->getIncomingValueForBlock(Pre), PatternMatch::m_Zero()))
+    return false;
+  // A carried word and a cursor already need two pairs. Keeping the byte
+  // count live alongside the next word forces a spill on every comparison.
+  if (llvm::count_if(L->getHeader()->phis(), [](PHINode &PN) {
+        return !PN.getType()->isIntegerTy(8);
+      }) > 2)
+    return false;
+  const SCEV *Bound = SE.getSCEV(Limit);
+  // InstCombine can turn (2^n - 1) - i into i xor (2^n - 1).
+  // SCEV may then treat the whole expression as an unknown.
+  bool Fits = SE.getUnsignedRangeMax(Bound).ule(256);
+  if (auto *Xor = dyn_cast<BinaryOperator>(Limit))
+    if (Xor->getOpcode() == Instruction::Xor)
+      Fits |= SE.getUnsignedRangeMax(SE.getSCEV(Xor->getOperand(0))).ult(256) &&
+              SE.getUnsignedRangeMax(SE.getSCEV(Xor->getOperand(1))).ult(256);
+  return Fits &&
+         SE.isLoopEntryGuardedByCond(L, ICmpInst::ICMP_NE, Bound,
+                                     SE.getZero(Limit->getType()));
+}
+
+static void countDown(Loop *L) {
+  auto *Latch = L->getLoopLatch();
+  auto *Pre = L->getLoopPreheader();
+  auto *Br = cast<BranchInst>(Latch->getTerminator());
+  auto *Cmp = cast<ICmpInst>(Br->getCondition());
+  auto *Inc = cast<BinaryOperator>(Cmp->getOperand(0));
+  auto *IV = cast<PHINode>(Inc->getOperand(0));
+  IRBuilder<> Init(Pre->getTerminator());
+  IRBuilder<> B(Br);
+  auto *Count = PHINode::Create(B.getInt8Ty(), 2, "remaining", IV);
+  Count->addIncoming(Init.CreateTrunc(Cmp->getOperand(1), B.getInt8Ty()), Pre);
+  Value *Next = B.CreateSub(Count, B.getInt8(1));
+  Count->addIncoming(Next, Latch);
+  Br->setCondition(B.CreateICmpNE(Next, B.getInt8(0)));
+  Cmp->eraseFromParent();
+  IV->removeIncomingValue(Latch, false);
+  Inc->eraseFromParent();
+  IV->eraseFromParent();
+}
+
+// For a bounded walk over records, (i xor mask) == mask - i when mask
+// consists of low ones. Step backwards by the record size instead of
+// multiplying the reversed index for each field access.
+static GetElementPtrInst *findReverseField(Loop *L, ScalarEvolution &SE) {
+  if (L->getNumBlocks() != 1 || !L->getLoopPreheader())
+    return nullptr;
+  auto *Body = L->getHeader();
+  for (Instruction &I : *Body) {
+    auto *GEP = dyn_cast<GetElementPtrInst>(&I);
+    if (!GEP || GEP->getNumIndices() != 3 ||
+        !isa<GlobalVariable>(GEP->getPointerOperand()) ||
+        !PatternMatch::match(GEP->getOperand(1), PatternMatch::m_Zero()) ||
+        !GEP->getResultElementType()->isIntegerTy(8))
+      continue;
+    auto *Array = dyn_cast<ArrayType>(GEP->getSourceElementType());
+    auto *Xor = dyn_cast<BinaryOperator>(GEP->getOperand(2));
+    if (!Array || !Array->getElementType()->isStructTy() || !Xor ||
+        Xor->getOpcode() != Instruction::Xor || !Xor->hasOneUse() ||
+        !Xor->getType()->isIntegerTy(16))
+      continue;
+    auto *Mask = dyn_cast<ConstantInt>(Xor->getOperand(1));
+    auto *IV = dyn_cast<PHINode>(Xor->getOperand(0));
+    if (!Mask || !Mask->getValue().isMask() || !IV || IV->getParent() != Body ||
+        !PatternMatch::match(IV->getIncomingValueForBlock(L->getLoopPreheader()),
+                             PatternMatch::m_Zero()) ||
+        !PatternMatch::match(IV->getIncomingValueForBlock(Body),
+                             PatternMatch::m_Add(PatternMatch::m_Specific(IV),
+                                                 PatternMatch::m_One())))
+      continue;
+    unsigned Max = SE.getSmallConstantMaxTripCount(L);
+    if (Max && Max - 1 <= Mask->getZExtValue())
+      return GEP;
+  }
+  return nullptr;
+}
+
+static void reverseField(Loop *L, GetElementPtrInst *GEP) {
+  auto *Body = L->getHeader();
+  auto *Pre = L->getLoopPreheader();
+  auto *Xor = cast<BinaryOperator>(GEP->getOperand(2));
+  auto *Array = cast<ArrayType>(GEP->getSourceElementType());
+  IRBuilder<> Init(Pre->getTerminator());
+  Value *First = Init.CreateGEP(Array, GEP->getPointerOperand(),
+                                {GEP->getOperand(1), Xor->getOperand(1),
+                                 GEP->getOperand(3)});
+  auto *Ptr = PHINode::Create(GEP->getType(), 2, "reverse.field", &Body->front());
+  Ptr->addIncoming(First, Pre);
+  IRBuilder<> B(Body->getTerminator());
+  Ptr->addIncoming(B.CreateGEP(Array->getElementType(), Ptr, B.getInt16(-1)), Body);
+  GEP->replaceAllUsesWith(Ptr);
+  GEP->eraseFromParent();
+  Xor->eraseFromParent();
+}
+
 bool V6ClangLoopPointerInduction::runOnFunction(Function &F) {
   if (DisableLoopPointerInduction)
     return false;
@@ -352,7 +472,14 @@ bool V6ClangLoopPointerInduction::runOnFunction(Function &F) {
   auto &LI = getAnalysis<LoopInfoWrapperPass>().getLoopInfo();
   auto &SE = getAnalysis<ScalarEvolutionWrapperPass>().getSE();
   DistanceCandidates.clear();
+  SmallVector<Loop *, 4> ShortCounts;
+  SmallVector<std::pair<Loop *, GetElementPtrInst *>, 4> ReverseFields;
   for (Loop *L : LI.getLoopsInPreorder()) {
+    if (!F.hasOptNone() && canCountDown(L, SE))
+      ShortCounts.push_back(L);
+    if (!F.hasOptNone() && !F.hasOptSize())
+      if (auto *Field = findReverseField(L, SE))
+        ReverseFields.emplace_back(L, Field);
     if (L->getNumBlocks() != 1 || F.hasOptSize() || F.hasOptNone())
       continue;
     Value *Step;
@@ -401,7 +528,11 @@ bool V6ClangLoopPointerInduction::runOnFunction(Function &F) {
       DistanceCandidates.insert(IV);
   }
 
-  bool Changed = false;
+  bool Changed = !ReverseFields.empty() || !ShortCounts.empty();
+  for (auto [L, Field] : ReverseFields)
+    reverseField(L, Field);
+  for (Loop *L : ShortCounts)
+    countDown(L);
   // Process outer streams before any inner-loop CFG changes.
   for (Loop *L : LI) {
     for (Loop *Sub : depth_first(L))
@@ -472,17 +603,189 @@ static bool splitCountdown(Loop *L) {
   return true;
 }
 
+// In a pre-increment scan, an exit-only use of the previous pointer makes
+// RA copy the entire pair on every trip. Recover it once in the exit.
+static bool sinkPreviousPointer(Loop *L, PHINode &PN, GetElementPtrInst *Step) {
+  BasicBlock *Exit = L->getExitBlock();
+  if (L->getNumBlocks() != 1 || !Exit ||
+      Exit->getSinglePredecessor() != L->getHeader() ||
+      Step->getParent() != L->getHeader() || !PN.hasNUses(2) ||
+      !llvm::any_of(Step->users(), [&](User *U) {
+        auto *Load = dyn_cast<LoadInst>(U);
+        return Load && Load->getParent() == L->getHeader();
+      }))
+    return false;
+  for (Use &U : PN.uses()) {
+    auto *I = cast<Instruction>(U.getUser());
+    if (I == Step)
+      continue;
+    if (L->contains(I) || (isa<PHINode>(I) && I->getParent() == Exit))
+      return false;
+    auto *End = PHINode::Create(PN.getType(), 1, "scan.next", &Exit->front());
+    End->addIncoming(Step, L->getHeader());
+    IRBuilder<> B(Exit, Exit->getFirstInsertionPt());
+    U.set(B.CreateGEP(B.getInt8Ty(), End, B.getInt16(-1)));
+    return true;
+  }
+  return false;
+}
+
+// LSR often expresses a second stream as a large fixed displacement from
+// the first. A second INX is cheaper than materializing that displacement
+// every iteration. Keep small field offsets on the original pointer.
+static bool simplifyPointerSteps(Loop *L) {
+  auto *Header = L->getHeader();
+  auto *Latch = L->getLoopLatch();
+  auto *Pre = L->getLoopPreheader();
+  const DataLayout &DL = Header->getModule()->getDataLayout();
+  bool SingleStream = llvm::count_if(Header->phis(), [](PHINode &PN) {
+    return !PN.getType()->isIntegerTy(8);
+  }) == 1;
+  bool Changed = false;
+  for (PHINode &PN : Header->phis()) {
+    if (!PN.getType()->isPointerTy() || DL.getIndexTypeSizeInBits(PN.getType()) != 16)
+      continue;
+    auto *Step = dyn_cast<GetElementPtrInst>(PN.getIncomingValueForBlock(Latch));
+    APInt Stride(16, 0);
+    if (!Step || Step->getPointerOperand() != &PN ||
+        !Step->accumulateConstantOffset(DL, Stride) || Stride.isZero())
+      continue;
+    for (Instruction &I : make_early_inc_range(*Header)) {
+      auto *GEP = dyn_cast<GetElementPtrInst>(&I);
+      APInt Offset(16, 0);
+      if (!GEP || GEP == Step || GEP->getPointerOperand() != &PN ||
+          !GEP->accumulateConstantOffset(DL, Offset) || Offset != Stride)
+        continue;
+      // The adjacent load and the latch increment may use different
+      // element types. Share a plain byte GEP without inheriting poison
+      // from a stronger inbounds promise on either address.
+      IRBuilder<> B(Header, Header->getFirstInsertionPt());
+      Value *Next = B.CreateGEP(B.getInt8Ty(), &PN, B.getInt16(Stride.getZExtValue()),
+                                "adjacent");
+      Step->replaceAllUsesWith(Next);
+      GEP->replaceAllUsesWith(Next);
+      Step->eraseFromParent();
+      GEP->eraseFromParent();
+      Step = cast<GetElementPtrInst>(Next);
+      Changed = true;
+      break;
+    }
+    if (Stride.isOne() && sinkPreviousPointer(L, PN, Step))
+      return true;
+    // Compare the two current cursors after the backwards step, not
+    // the next cursor and a saved copy of its predecessor.
+    if (Stride.isAllOnes() && Header == Latch && Step->hasOneUse() &&
+        llvm::any_of(PN.users(), [](User *U) { return isa<ICmpInst>(U); }) &&
+        llvm::any_of(PN.users(), [](User *U) { return isa<StoreInst>(U); })) {
+      IRBuilder<> Init(Pre->getTerminator());
+      Value *Start = Init.CreateGEP(Init.getInt8Ty(), PN.getIncomingValueForBlock(Pre),
+                                    Init.getInt16(1));
+      IRBuilder<> B(Header, Header->getFirstInsertionPt());
+      auto *Prev = PHINode::Create(PN.getType(), 2, "backward", &PN);
+      Prev->addIncoming(Start, Pre);
+      Value *Current = B.CreateGEP(B.getInt8Ty(), Prev, B.getInt16(-1));
+      Prev->addIncoming(Current, Latch);
+      PN.replaceAllUsesWith(Current);
+      PN.eraseFromParent();
+      Step->eraseFromParent();
+      return true;
+    }
+    if (!SingleStream || !Stride.isOne())
+      continue;
+    for (User *U : PN.users()) {
+      auto *GEP = dyn_cast<GetElementPtrInst>(U);
+      APInt Offset(16, 0);
+      if (!GEP || !L->contains(GEP) || !GEP->hasOneUse() ||
+          !GEP->accumulateConstantOffset(DL, Offset) ||
+          Offset.abs().ult(8))
+        continue;
+      User *Use = *GEP->user_begin();
+      if (!isa<LoadInst>(Use) &&
+          !(isa<StoreInst>(Use) && cast<StoreInst>(Use)->getPointerOperand() == GEP))
+        continue;
+      IRBuilder<> Init(Pre->getTerminator());
+      IRBuilder<> B(Latch->getTerminator());
+      auto *Other = PHINode::Create(PN.getType(), 2, "related", &PN);
+      Other->addIncoming(Init.CreateGEP(B.getInt8Ty(), PN.getIncomingValueForBlock(Pre),
+                                        Init.getInt16(Offset.getZExtValue())), Pre);
+      Other->addIncoming(B.CreateGEP(B.getInt8Ty(), Other, B.getInt16(1)), Latch);
+      GEP->replaceAllUsesWith(Other);
+      GEP->eraseFromParent();
+      return true;
+    }
+  }
+  return Changed;
+}
+
+// A sentinel scan may keep an index solely to return its final value.
+// Fold a constant displacement into the initial pointer and recover the
+// length on the exit edge, not on every iteration.
+static bool convertLengthScan(Loop *L, PHINode *IV, GetElementPtrInst *Addr) {
+  auto *Body = L->getHeader();
+  auto *Pre = L->getLoopPreheader();
+  auto *Exit = L->getExitBlock();
+  if (L->getNumBlocks() != 1 || !Exit || !IV->hasNUses(2) ||
+      !Addr->hasOneUse() || !Addr->getResultElementType()->isIntegerTy(8) ||
+      !isa<GlobalVariable>(Addr->getPointerOperand()) ||
+      !PatternMatch::match(IV->getIncomingValueForBlock(Pre), PatternMatch::m_AllOnes()))
+    return false;
+  auto *Inc = cast<BinaryOperator>(IV->getIncomingValueForBlock(Body));
+  if (!Inc->hasNUses(2))
+    return false;
+  PHINode *Result = nullptr;
+  for (User *U : Inc->users())
+    if (U != IV)
+      Result = dyn_cast<PHINode>(U);
+  if (!Result || Result->getParent() != Exit || Result->getNumIncomingValues() != 1)
+    return false;
+  auto *Field = dyn_cast<GetElementPtrInst>(*Addr->user_begin());
+  APInt Offset(16, 0);
+  const DataLayout &DL = Body->getModule()->getDataLayout();
+  if (!Field || Field->getParent() != Body || !Field->hasOneUse() ||
+      Field->getPointerOperand() != Addr || !isa<LoadInst>(*Field->user_begin()) ||
+      DL.getPointerTypeSizeInBits(Addr->getType()) != 16 ||
+      DL.getIndexTypeSizeInBits(Addr->getType()) != 16 ||
+      DL.isNonIntegralPointerType(Addr->getType()) ||
+      !Field->accumulateConstantOffset(DL, Offset))
+    return false;
+
+  IRBuilder<> Init(Pre->getTerminator());
+  Value *Start = Init.CreateGEP(Init.getInt8Ty(), Addr->getPointerOperand(),
+                                Init.getInt16(Offset.getZExtValue() - 1));
+  IRBuilder<> B(Body->getTerminator());
+  auto *Ptr = PHINode::Create(Addr->getType(), 2, "scan", IV);
+  Ptr->addIncoming(Start, Pre);
+  Ptr->addIncoming(B.CreateGEP(B.getInt8Ty(), Ptr, B.getInt16(1)), Body);
+  Field->replaceAllUsesWith(Ptr);
+  Field->eraseFromParent();
+  Addr->eraseFromParent();
+  auto *End = PHINode::Create(Ptr->getType(), 1, "scan.end", Result);
+  End->addIncoming(Ptr->getIncomingValueForBlock(Body), Body);
+  IRBuilder<> Out(Exit, Exit->getFirstInsertionPt());
+  Value *AfterFirst = Init.CreateGEP(Init.getInt8Ty(), Start, Init.getInt16(1));
+  Result->replaceAllUsesWith(Out.CreateSub(Out.CreatePtrToInt(End, IV->getType()),
+                                           Out.CreatePtrToInt(AfterFirst, IV->getType())));
+  Result->eraseFromParent();
+  IV->removeIncomingValue(Body, false);
+  Inc->eraseFromParent();
+  IV->eraseFromParent();
+  return true;
+}
+
 bool V6ClangLoopPointerInduction::processLoop(Loop *L) {
 
   if (!L->getLoopPreheader() || !L->getLoopLatch())
     return false;
   if (splitCountdown(L))
     return true;
+  bool Changed = false;
+  if (L->isInnermost() && !L->getHeader()->getParent()->hasOptNone())
+    Changed |= simplifyPointerSteps(L);
 
   Value *Step;
   PHINode *CounterIV = findCounterIV(L, Step);
   if (!CounterIV)
-    return false;
+    return Changed;
 
   // In an outer loop a new pointer competes with all inner live ranges.
   // Require one address-only index and no other word-sized recurrence.
@@ -516,13 +819,16 @@ bool V6ClangLoopPointerInduction::processLoop(Loop *L) {
   }
 
   if (GEPs.empty())
-    return false;
+    return Changed;
   if (!L->getSubLoops().empty() && GEPs.front()->getParent() != L->getHeader())
     return false;
 
+  if (GEPs.size() == 1 && Step == ConstantInt::get(CounterIV->getType(), 1) &&
+      convertLengthScan(L, CounterIV, GEPs.front()))
+    return true;
+
   PHINode *FirstPtrPhi = nullptr;
   Value *FirstPtrBase = nullptr;
-  bool Changed = false;
 
   for (GetElementPtrInst *GEP : GEPs) {
     Value *Base = GEP->getPointerOperand();

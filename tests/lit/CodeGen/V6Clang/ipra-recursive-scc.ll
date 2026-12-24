@@ -70,8 +70,7 @@ entry:
 ; CHECK:       CALL ping
 ;
 ; CHECK-LABEL: caller_leaf:
-; CHECK:       MOV D, H
-; CHECK-NEXT:  MOV E, L
+; CHECK:       XCHG
 ; CHECK-NEXT:  CALL leaf
 ; CHECK-NEXT:  XCHG
 ; CHECK-NEXT:  RET

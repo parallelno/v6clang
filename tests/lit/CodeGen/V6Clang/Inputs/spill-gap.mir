@@ -2,11 +2,15 @@
 --- |
   define i8 @gap() { ret i8 0 }
   define i8 @clobber() { ret i8 0 }
+  define i8 @second_copy() { ret i8 0 }
+  define i8 @overwrite() { ret i8 0 }
+  define i8 @nested() { ret i8 0 }
+  define i8 @observe_sp() { ret i8 0 }
 ...
 # CHECK-LABEL: name: gap
-# CHECK: V6CLANG_SPILL8 $b
+# CHECK-NOT: V6CLANG_SPILL8
 # CHECK: $c = MOVrr
-# CHECK-NEXT: $a = MOVrr $b
+# CHECK-NEXT: $a = MOVrr {{(killed )?}}$b
 ---
 name: gap
 tracksRegLiveness: true
@@ -35,4 +39,83 @@ body: |
     $b = MOVrr $d
     $a = V6CLANG_RELOAD8 %stack.0, implicit-def $flags
     RET implicit $a, implicit $b, implicit-def $sp, implicit $sp
+...
+# CHECK-LABEL: name: second_copy
+# CHECK: $c = MOVrr {{(killed )?}}$b
+# CHECK: $b = MVIr 3
+# CHECK-NEXT: $a = MOVrr {{(killed )?}}$c
+---
+name: second_copy
+tracksRegLiveness: true
+stack:
+  - { id: 0, type: spill-slot, size: 1, alignment: 1 }
+body: |
+  bb.0:
+    liveins: $b
+    V6CLANG_SPILL8 killed $b, %stack.0, implicit-def $flags
+    $c = V6CLANG_RELOAD8 %stack.0, implicit-def $flags
+    $b = MVIr 3
+    $a = V6CLANG_RELOAD8 %stack.0, implicit-def $flags
+    RET implicit $a, implicit $b, implicit $c, implicit-def $sp, implicit $sp
+...
+# A full def kills the first reload, but a write to H must not kill L.
+# CHECK-LABEL: name: overwrite
+# CHECK-NOT: V6CLANG_RELOAD16 %stack.0
+# CHECK: $hl = V6CLANG_RELOAD16 %stack.1
+# CHECK-NEXT: $h = MVIr 7
+---
+name: overwrite
+tracksRegLiveness: true
+stack:
+  - { id: 0, type: spill-slot, size: 2, alignment: 1 }
+  - { id: 1, type: spill-slot, size: 2, alignment: 1 }
+body: |
+  bb.0:
+    $hl = V6CLANG_RELOAD16 %stack.0, implicit-def $flags
+    $hl = V6CLANG_RELOAD16 %stack.1, implicit-def $flags
+    $h = MVIr 7
+    RET implicit $hl, implicit-def $sp, implicit $sp
+...
+# CHECK-LABEL: name: nested
+# CHECK: PUSH {{(killed )?}}$bc
+# CHECK-NEXT: PUSH {{(killed )?}}$de
+# CHECK: $de = POP
+# CHECK-NEXT: $bc = POP
+---
+name: nested
+tracksRegLiveness: true
+stack:
+  - { id: 0, type: spill-slot, size: 2, alignment: 1 }
+  - { id: 1, type: spill-slot, size: 2, alignment: 1 }
+body: |
+  bb.0:
+    liveins: $bc, $de
+    V6CLANG_SPILL16 killed $bc, %stack.0, implicit-def $flags
+    V6CLANG_SPILL16 killed $de, %stack.1, implicit-def $flags
+    $bc = LXI 12
+    $de = LXI 34
+    $a = MOVrr $c
+    $h = MOVrr $e
+    $de = V6CLANG_RELOAD16 %stack.1, implicit-def $flags
+    $bc = V6CLANG_RELOAD16 %stack.0, implicit-def $flags
+    RET implicit $a, implicit $h, implicit $bc, implicit $de, implicit-def $sp, implicit $sp
+...
+# CHECK-LABEL: name: observe_sp
+# CHECK: V6CLANG_SPILL16
+# CHECK: DAD $sp
+# CHECK: $hl = V6CLANG_RELOAD16
+---
+name: observe_sp
+tracksRegLiveness: true
+stack:
+  - { id: 0, type: spill-slot, size: 2, alignment: 1 }
+body: |
+  bb.0:
+    liveins: $hl
+    V6CLANG_SPILL16 killed $hl, %stack.0, implicit-def $flags
+    $hl = LXI 4
+    DAD $sp, implicit-def $hl, implicit-def $flags, implicit $hl
+    $a = MOVrr $l
+    $hl = V6CLANG_RELOAD16 %stack.0, implicit-def $flags
+    RET implicit $a, implicit $hl, implicit-def $sp, implicit $sp
 ...

@@ -18,15 +18,16 @@
 //      Balanced (-O1):  Delta<=2          (16cc/2B vs 12cc/3B, neutral)
 //      Size (-Os/-Oz):  Delta<=3          (24cc/3B vs 12cc/3B, size tie)
 //
-// 2. Dead LXI elimination: if HL is loaded (LXI HL, X) and then
-//    immediately overwritten without use, remove the first LXI.
-//    Kept as a belt-and-braces pass for cross-pattern leftovers.
+// 2. Remove overwritten HL constants and private patched-slot reloads.
 //
 //===----------------------------------------------------------------------===//
 
 #include "V6Clang.h"
 #include "MCTargetDesc/V6ClangMCTargetDesc.h"
 #include "V6ClangInstrCost.h"
+#include "V6ClangInstrInfo.h"
+#include "llvm/ADT/STLExtras.h"
+#include "llvm/CodeGen/LivePhysRegs.h"
 #include "llvm/CodeGen/MachineFunctionPass.h"
 #include "llvm/CodeGen/MachineInstrBuilder.h"
 #include "llvm/CodeGen/TargetInstrInfo.h"
@@ -113,7 +114,7 @@ public:
 
 private:
   bool foldHLChain(MachineBasicBlock &MBB, unsigned MaxDelta);
-  bool eliminateDeadLXI(MachineBasicBlock &MBB);
+  bool eliminateOverwrittenLoads(MachineBasicBlock &MBB);
 
   /// Compute the maximum |Delta| for which an LXI replacement is
   /// considered profitable, based on optimization mode.
@@ -142,15 +143,6 @@ private:
            MI.getOperand(0).isReg() && MI.getOperand(0).getReg() == V6Clang::HL;
   }
 
-  /// True if MI uses any part of HL.
-  static bool usesHL(const MachineInstr &MI) {
-    for (const MachineOperand &MO : MI.operands()) {
-      if (!MO.isReg() || !MO.isUse()) continue;
-      Register R = MO.getReg();
-      if (R == V6Clang::HL || R == V6Clang::H || R == V6Clang::L) return true;
-    }
-    return false;
-  }
 };
 
 } // end anonymous namespace
@@ -216,6 +208,15 @@ bool V6ClangLoadStoreOpt::foldHLChain(MachineBasicBlock &MBB, unsigned MaxDelta)
   for (auto I = MBB.begin(), E = MBB.end(); I != E; ) {
     MachineInstr &MI = *I;
 
+    // A labelled LXI may itself be writable spill storage, not a constant.
+    if (MI.isBundled() || MI.isInlineAsm() || MI.isCall() ||
+        MI.getPreInstrSymbol() || MI.getPostInstrSymbol() ||
+        (MI.getOpcode() == V6Clang::LXI && MI.getOperand(1).getTargetFlags())) {
+      State.reset();
+      ++I;
+      continue;
+    }
+
     // INX HL / DCX HL — bump tracker, leave instruction.
     if (isINX_HL(MI)) {
       if (State.isKnown()) State.bump(+1);
@@ -269,36 +270,46 @@ bool V6ClangLoadStoreOpt::foldHLChain(MachineBasicBlock &MBB, unsigned MaxDelta)
   return Changed;
 }
 
-/// Remove LXI HL, X when HL is immediately overwritten without being used.
-bool V6ClangLoadStoreOpt::eliminateDeadLXI(MachineBasicBlock &MBB) {
+// Track only locally proven overwrites, not inferred dead live-outs. A write
+// to L alone does not kill H; a read-modify-write consumes the old value.
+bool V6ClangLoadStoreOpt::eliminateOverwrittenLoads(MachineBasicBlock &MBB) {
+  const auto *TRI = MBB.getParent()->getSubtarget().getRegisterInfo();
   bool Changed = false;
-
-  for (auto I = MBB.begin(), E = MBB.end(); I != E; ) {
-    if (!(I->getOpcode() == V6Clang::LXI && I->getNumOperands() >= 1 &&
-          I->getOperand(0).isReg() && I->getOperand(0).getReg() == V6Clang::HL)) {
-      ++I;
+  bool DeadA = false, DeadH = false, DeadL = false;
+  for (MachineInstr &MI : llvm::make_early_inc_range(llvm::reverse(MBB))) {
+    if (MI.isDebugInstr())
+      continue;
+    unsigned Op = MI.getOpcode();
+    if (MI.isBundled() || MI.isCall() || MI.isTerminator() || MI.isInlineAsm() ||
+        (MI.hasUnmodeledSideEffects() && Op != V6Clang::LHLD &&
+         Op != V6Clang::MOVrr)) {
+      DeadA = DeadH = DeadL = false;
       continue;
     }
-
-    auto Next = std::next(I);
-    bool Dead = false;
-    while (Next != MBB.end()) {
-      if (usesHL(*Next))
-        break;
-      if (clobbersHL(*Next)) {
-        Dead = true;
-        break;
+    if ((Op == V6Clang::LXI || Op == V6Clang::LHLD || Op == V6Clang::LDA) &&
+        !MI.getPreInstrSymbol() && !MI.getPostInstrSymbol() &&
+        MI.getNumOperands() == 2 && MI.memoperands_empty()) {
+      const MachineOperand &Addr = MI.getOperand(1);
+      bool Removable = Op == V6Clang::LXI
+                           ? MI.getOperand(0).getReg() == V6Clang::HL &&
+                                 !Addr.getTargetFlags()
+                           : Addr.isMCSymbol() &&
+                                 Addr.getTargetFlags() == V6ClangII::MO_PATCH_IMM;
+      if (Removable && (Op == V6Clang::LDA ? DeadA : DeadH && DeadL)) {
+        MI.eraseFromParent();
+        Changed = true;
+        continue;
       }
-      ++Next;
     }
-
-    if (Dead) {
-      auto ToErase = I++;
-      ToErase->eraseFromParent();
-      Changed = true;
-    } else {
-      ++I;
-    }
+    auto Update = [&](Register R, bool &Dead) {
+      if (MI.readsRegister(R, TRI))
+        Dead = false;
+      else if (MI.definesRegister(R, TRI))
+        Dead = true;
+    };
+    Update(V6Clang::A, DeadA);
+    Update(V6Clang::H, DeadH);
+    Update(V6Clang::L, DeadL);
   }
 
   return Changed;
@@ -311,8 +322,12 @@ bool V6ClangLoadStoreOpt::runOnMachineFunction(MachineFunction &MF) {
   unsigned MaxDelta = getMaxDelta(MF);
   bool Changed = false;
   for (MachineBasicBlock &MBB : MF) {
-    Changed |= foldHLChain(MBB, MaxDelta);
-    Changed |= eliminateDeadLXI(MBB);
+    bool Local = foldHLChain(MBB, MaxDelta);
+    Local |= eliminateOverwrittenLoads(MBB);
+    if (Local) {
+      recomputeLivenessFlags(MBB);
+      Changed = true;
+    }
   }
   return Changed;
 }

@@ -188,7 +188,7 @@ V6ClangTargetLowering::V6ClangTargetLowering(const V6ClangTargetMachine &TM,
   setOperationAction(ISD::CTLZ,  MVT::i16, Expand);
   setOperationAction(ISD::CTTZ,  MVT::i16, Expand);
   setOperationAction(ISD::CTPOP, MVT::i16, Expand);
-  setOperationAction(ISD::BSWAP, MVT::i16, Expand);
+  setOperationAction(ISD::BSWAP, MVT::i16, Legal);
 
   setOperationAction(ISD::MULHS,     MVT::i16, Expand);
   setOperationAction(ISD::MULHU,     MVT::i16, Expand);
@@ -255,6 +255,7 @@ const char *V6ClangTargetLowering::getTargetNodeName(unsigned Opcode) const {
   case V6ClangISD::SEXT:      return "V6ClangISD::SEXT";
   case V6ClangISD::NEG8:      return "V6ClangISD::NEG8";
   case V6ClangISD::MUL8_SHIFT_ADD: return "V6ClangISD::MUL8_SHIFT_ADD";
+  case V6ClangISD::MUL16_CONST: return "V6ClangISD::MUL16_CONST";
   case V6ClangISD::SHL16_DAD:   return "V6ClangISD::SHL16_DAD";
   case V6ClangISD::SHL16_BYTE:  return "V6ClangISD::SHL16_BYTE";
   case V6ClangISD::SHL16_RAM_HI:return "V6ClangISD::SHL16_RAM_HI";
@@ -314,6 +315,37 @@ static bool isCopyFromArgReg(SDValue V, unsigned PhysReg,
   if (!Reg.isVirtual())
     return Reg == PhysReg;
   return DAG.getMachineFunction().getRegInfo().getLiveInPhysReg(Reg) == PhysReg;
+}
+
+// Each non-leading bit costs a DAD H, plus a DAD of the original
+// multiplicand for a set bit. Budget two DADs for another pair copy
+// and four for subtracting the product from zero.
+static SDValue constantProduct(SelectionDAG &DAG, SDLoc DL, SDValue X,
+                               unsigned K) {
+  auto Cost = [](unsigned C) { return Log2_32(C) + llvm::popcount(C) - 1; };
+  auto Chain = [&](SDValue V, unsigned C) {
+    if (C == 1)
+      return V;
+    return DAG.getNode(V6ClangISD::MUL16_CONST, DL, MVT::i16, V,
+                       DAG.getTargetConstant(C, DL, MVT::i16));
+  };
+  bool Negate = Cost(65536 - K) + 4 < Cost(K);
+  if (Negate)
+    K = 65536 - K;
+  unsigned Best = Cost(K), Factor = 1;
+  for (unsigned F = 3; F * F <= K; F += 2) {
+    if (K % F)
+      continue;
+    unsigned Split = Cost(F) + Cost(K / F) + 2;
+    if (Split < Best) {
+      Best = Split;
+      Factor = F;
+    }
+  }
+  SDValue Result = Chain(Chain(X, Factor), K / Factor);
+  return Negate ? DAG.getNode(ISD::SUB, DL, MVT::i16,
+                              DAG.getConstant(0, DL, MVT::i16), Result)
+                : Result;
 }
 
 SDValue V6ClangTargetLowering::PerformDAGCombine(SDNode *N,
@@ -392,6 +424,13 @@ SDValue V6ClangTargetLowering::PerformDAGCombine(SDNode *N,
           SDValue Shift = DAG.getNode(V6ClangISD::SHL16_DAD, DL, MVT::i16,
                                       X, Count);
           return DAG.getNode(ISD::ADD, DL, MVT::i16, Shift, X);
+        }
+        // Even the longest binary chain costs at most 30 DADs. Keep
+        // compact libcalls for size builds and ordinary shifts for 2^n.
+        if (N->getValueType(0) == MVT::i16 && K > 2 && !isPowerOf2_64(K) &&
+            !DAG.getMachineFunction().getFunction().hasOptSize() &&
+            DAG.getMachineFunction().getTarget().getOptLevel() != CodeGenOptLevel::None) {
+          return constantProduct(DAG, SDLoc(N), N->getOperand(0), K);
         }
       }
     }
@@ -1091,9 +1130,12 @@ SDValue V6ClangTargetLowering::LowerROTL(SDValue Op, SelectionDAG &DAG) const {
     // O68 Phase 2: rotl i16 x, 1 → V6ClangISD::ROTL16_1 (DAD H + ACI 0).
     // Other constants and variable amounts return SDValue() so LLVM
     // falls back to the default Expand path (SHL+SRL+OR).
-    if (auto *CA = dyn_cast<ConstantSDNode>(Amt))
+    if (auto *CA = dyn_cast<ConstantSDNode>(Amt)) {
+      if ((CA->getZExtValue() & 15) == 8)
+        return DAG.getNode(ISD::BSWAP, DL, MVT::i16, Val);
       if ((CA->getZExtValue() & 15) == 1)
         return DAG.getNode(V6ClangISD::ROTL16_1, DL, MVT::i16, Val);
+    }
     return SDValue();
   }
 
@@ -1411,6 +1453,13 @@ SDValue V6ClangTargetLowering::LowerFormalArguments(
 // Return: i8 → A, i16 → HL, i32 → DE:HL (DE=high, HL=low)
 //===----------------------------------------------------------------------===//
 
+static MCPhysReg wordReturnRegister(unsigned Index) {
+  static constexpr MCPhysReg Regs[] = {V6Clang::HL, V6Clang::DE};
+  if (Index >= std::size(Regs))
+    report_fatal_error("V6CLANG: too many i16 return values");
+  return Regs[Index];
+}
+
 SDValue V6ClangTargetLowering::LowerReturn(
     SDValue Chain, CallingConv::ID CallConv, bool isVarArg,
     const SmallVectorImpl<ISD::OutputArg> &Outs,
@@ -1423,7 +1472,6 @@ SDValue V6ClangTargetLowering::LowerReturn(
 
   // Return register assignment: i8→A, i16→HL (first), DE (second).
   // For i32 returns (type-legalized to two i16), this gives DE:HL.
-  static const MCPhysReg RetRegsI16[] = {V6Clang::HL, V6Clang::DE};
   unsigned I16RetIdx = 0;
 
   for (unsigned i = 0, e = Outs.size(); i != e; ++i) {
@@ -1435,9 +1483,7 @@ SDValue V6ClangTargetLowering::LowerReturn(
       Glue = Chain.getValue(1);
       RetOps.push_back(DAG.getRegister(V6Clang::A, MVT::i8));
     } else if (VT == MVT::i16) {
-      if (I16RetIdx >= 2)
-        report_fatal_error("V6CLANG: too many i16 return values");
-      MCPhysReg Reg = RetRegsI16[I16RetIdx++];
+      MCPhysReg Reg = wordReturnRegister(I16RetIdx++);
       Chain = DAG.getCopyToReg(Chain, DL, Reg, Val, Glue);
       Glue = Chain.getValue(1);
       RetOps.push_back(DAG.getRegister(Reg, MVT::i16));
@@ -1573,13 +1619,14 @@ SDValue V6ClangTargetLowering::LowerCall(TargetLowering::CallLoweringInfo &CLI,
   Glue = Chain.getValue(1);
 
   // Copy return values from physical registers.
+  unsigned I16RetIdx = 0;
   for (unsigned i = 0, e = Ins.size(); i != e; ++i) {
     MVT VT = Ins[i].VT;
     MCPhysReg RetReg;
     if (VT == MVT::i8)
       RetReg = V6Clang::A;
     else if (VT == MVT::i16)
-      RetReg = V6Clang::HL;
+      RetReg = wordReturnRegister(I16RetIdx++);
     else
       report_fatal_error("V6CLANG: unsupported call return type");
 

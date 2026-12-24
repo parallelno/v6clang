@@ -1,5 +1,23 @@
 ; RUN: llc -mtriple=i8080-unknown-v6clang -verify-machineinstrs < %s | FileCheck %s
 
+define i16 @constant_product(i16 %x) {
+; CHECK-LABEL: constant_product:
+; CHECK-NOT: __mulhi3
+; CHECK: DAD H
+; CHECK: DAD {{[BD]}}
+; CHECK-NOT: __mulhi3
+; CHECK: RET
+  %r = mul i16 %x, 25173
+  ret i16 %r
+}
+
+define i16 @compact_product(i16 %x) optsize {
+; CHECK-LABEL: compact_product:
+; CHECK: JMP __mulhi3
+  %r = mul i16 %x, 25173
+  ret i16 %r
+}
+
 ; Test that i16 multiply generates an efficient tail call to __mulhi3 with no
 ; operand shuffling.  The HL-sourced first argument must map directly to the
 ; physical HL register required by the V6CLANG calling convention so that zero

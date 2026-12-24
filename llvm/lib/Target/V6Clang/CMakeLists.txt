@@ -49,6 +49,8 @@ add_llvm_target(V6ClangCodeGen
   V6ClangTargetMachine.cpp
   V6ClangTargetTransformInfo.cpp
   V6ClangTypeNarrowing.cpp
+  V6ClangWideArithmetic.cpp
+  V6ClangSmallCopy.cpp
   V6ClangXchgOpt.cpp
   V6ClangZeroTestOpt.cpp
 

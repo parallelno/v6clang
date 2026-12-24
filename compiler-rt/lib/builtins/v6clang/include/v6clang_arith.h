@@ -114,6 +114,41 @@ V6CLANG_RT unsigned __v6clang_mulqihi3(unsigned char a, unsigned char b) {
     );
 }
 
+/* HL times unsigned A, modulo 65536. Keep the first nonzero partial
+ * product in HL and enter the unrolled chain at the next bit. */
+V6CLANG_RT unsigned __v6clang_mul_u8(unsigned x, unsigned char y) {
+    __asm__ volatile (
+        "MOV D,H\n\tMOV E,L\n\t"
+        "ADD A\n\tJC 7f\n\t"
+        "ADD A\n\tJC 6f\n\t"
+        "ADD A\n\tJC 5f\n\t"
+        "ADD A\n\tJC 4f\n\t"
+        "ADD A\n\tJC 3f\n\t"
+        "ADD A\n\tJC 2f\n\t"
+        "ADD A\n\tJC 1f\n\t"
+        "ORA A\n\tRNZ\n\tLXI H,0\n\tRET\n"
+        "7:\n\tDAD H\n\tADD A\n\tJNC 6f\n\tDAD D\n"
+        "6:\n\tDAD H\n\tADD A\n\tJNC 5f\n\tDAD D\n"
+        "5:\n\tDAD H\n\tADD A\n\tJNC 4f\n\tDAD D\n"
+        "4:\n\tDAD H\n\tADD A\n\tJNC 3f\n\tDAD D\n"
+        "3:\n\tDAD H\n\tADD A\n\tJNC 2f\n\tDAD D\n"
+        "2:\n\tDAD H\n\tADD A\n\tJNC 1f\n\tDAD D\n"
+        "1:\n\tDAD H\n\tADD A\n\tRNC\n\tDAD D\n\tRET\n\t"
+    );
+}
+
+/* Negate both operands for a negative multiplier. The unsigned entry
+ * accepts magnitude 128, including the signed byte minimum. */
+V6CLANG_RT unsigned __v6clang_mul_s8(unsigned x, signed char y) {
+    __asm__ volatile (
+        "ORA A\n\tJP __v6clang_mul_u8\n\t"
+        "CMA\n\tINR A\n\tMOV C,A\n\t"
+        "XRA A\n\tSUB L\n\tMOV L,A\n\t"
+        "SBB A\n\tSUB H\n\tMOV H,A\n\t"
+        "MOV A,C\n\tJMP __v6clang_mul_u8\n\t"
+    );
+}
+
 /* ------------------------------------------------------------------
  * __mulhi3 — 16x16 -> 16-bit unsigned multiply (low 16 bits).
  *

@@ -130,6 +130,7 @@ def SDT_V6ClangNeg8 : SDTypeProfile<1, 1, [SDTCisVT<0, i8>, SDTCisVT<1, i8>]>;
 def V6Clangneg8     : SDNode<"V6ClangISD::NEG8", SDT_V6ClangNeg8>;
 
 def V6Clangmul8_shift_add : SDNode<"V6ClangISD::MUL8_SHIFT_ADD", SDTIntBinOp>;
+def V6Clangmul16_const : SDNode<"V6ClangISD::MUL16_CONST", SDTIntBinOp>;
 
 // Strategy-specific constant i16 shift SDNodes.
 def SDT_V6ClangShift16 : SDTypeProfile<1, 2, [SDTCisVT<0, i16>,
@@ -868,6 +869,20 @@ def V6CLANG_DAD : V6ClangPseudo<(outs GR16:$dst), (ins GR16:$lhs, GR16All:$rp),
     [(set i16:$dst, (V6Clangdad i16:$lhs, i16:$rp))]> {
   let isCommutable = 1;
 }
+
+let Defs = [FLAGS] in
+def V6CLANG_MUL16_CONST : V6ClangPseudo<(outs GR16:$dst),
+    (ins GR16Idx:$src, i16imm:$factor), "# MUL16_CONST $dst, $src, $factor",
+    [(set i16:$dst, (V6Clangmul16_const i16:$src, (i16 timm:$factor)))]>;
+
+let Defs = [A] in
+def V6CLANG_BSWAP16 : V6ClangPseudo<(outs GR16:$dst), (ins GR16:$src),
+    "# BSWAP16 $dst, $src", [(set i16:$dst, (bswap i16:$src))]>;
+
+let Defs = [A, FLAGS] in
+def V6CLANG_XOR_SWAP16 : V6ClangPseudo<(outs GR16:$dst),
+    (ins GR16:$lhs, GR16:$rhs), "# XOR_SWAP16 $dst, $lhs, $rhs",
+    [(set i16:$dst, (bswap (xor i16:$lhs, i16:$rhs)))]>;
 
 // Keep the original byte live outside A throughout the doubling chain.
 let Defs = [A, FLAGS] in

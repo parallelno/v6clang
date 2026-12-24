@@ -169,9 +169,9 @@ public:
   void addPostRegAlloc() override {
     if (getV6ClangStaticStackEnabled())
       addPass(createV6ClangStaticStackAllocPass());
+    addPass(createV6ClangSpillForwardingPass());
     if (getV6ClangSpillPatchedReloadEnabled())
       addPass(createV6ClangSpillPatchedReloadPass());
-    addPass(createV6ClangSpillForwardingPass());
     addPass(createV6ClangDebugFrameIndexPass());
   }
 
@@ -198,6 +198,10 @@ public:
     TargetPassConfig::addIRPasses();
     addPass(createV6ClangLoopPointerInductionPass());
     addPass(createV6ClangTypeNarrowingPass());
+    if (getOptLevel() != CodeGenOptLevel::None) {
+      addPass(createV6ClangWideArithmeticPass());
+      addPass(createV6ClangSmallCopyPass());
+    }
     // Run last so it sees the final IR shape: alloca uses promoted from
     // the optimized loops above turn into immediate `LXI HL, @gv+offset`
     // forms in ISel, avoiding the V6ClangISD::DAD XCHG dance for stack-local

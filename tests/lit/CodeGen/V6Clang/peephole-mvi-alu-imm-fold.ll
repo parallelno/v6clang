@@ -1,6 +1,11 @@
-; RUN: llc -march=v6clang -O2 -mv6clang-spill-patched-reload < %s | FileCheck %s
-; RUN: llc -march=v6clang -O2 -mv6clang-spill-patched-reload \
+; RUN: llc -march=v6clang -O2 -mv6clang-spill-patched-reload -v6clang-disable-spill-forwarding < %s | FileCheck %s
+; RUN: llc -march=v6clang -O2 -mv6clang-spill-patched-reload -v6clang-disable-spill-forwarding \
 ; RUN:     -v6clang-disable-mvi-alu-fold < %s | FileCheck --check-prefix=DIS %s
+; RUN: llc -march=v6clang -O2 -mv6clang-spill-patched-reload < %s | FileCheck --check-prefix=FORWARD %s
+; FORWARD-LABEL: fold_spill:
+; FORWARD-NOT: MOV M, B
+; FORWARD: XRA B
+; FORWARD-NEXT: XRA C
 ;
 ; O79: `MVI R, NN; ... ; ALU R` -> `... ; ALU-immediate NN` fold
 ; when R is dead after the ALU op and nothing in between reads/writes R.

@@ -1,5 +1,27 @@
 ; RUN: llc -march=v6clang < %s | FileCheck %s
 
+; CHECK-LABEL: swap_word:
+; CHECK: MOV A, H
+; CHECK-NEXT: MOV H, L
+; CHECK-NEXT: MOV L, A
+; CHECK-NEXT: RET
+define i16 @swap_word(i16 %x) {
+  %r = call i16 @llvm.bswap.i16(i16 %x)
+  ret i16 %r
+}
+
+; CHECK-LABEL: swap_xor:
+; CHECK: XRA E
+; CHECK: XRA D
+; CHECK-NOT: ORA
+; CHECK: RET
+define i16 @swap_xor(i16 %x, i16 %y) {
+  %v = xor i16 %x, %y
+  %r = call i16 @llvm.bswap.i16(i16 %v)
+  ret i16 %r
+}
+declare i16 @llvm.bswap.i16(i16)
+
 ; O68 Phase 2: rotl i16 x, 1 → DAD H + MVI A,0 + ADC L carry-fold (5B / 26cc).
 
 ;-------------------------------------------------------------

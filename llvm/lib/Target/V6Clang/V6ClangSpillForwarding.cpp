@@ -1,28 +1,26 @@
-//===-- V6ClangSpillForwarding.cpp - Post-RA spill/reload forwarding ----------===//
+//===-- V6ClangSpillForwarding.cpp - Post-RA spill/reload forwarding ------===//
 //
 // Part of the V6CLANG backend for LLVM.
 //
-// Post-RA pass (runs in addPostRegAlloc, before PEI):
-// Tracks which physical register holds each stack-slot value via
-// DenseMap<int, MCPhysReg> keyed by frame index.  When a RELOAD pseudo
-// references a slot whose value is still in a register, the RELOAD is
-// replaced with a MOV (or erased if dest == source).
-//
-// Special case: when a killed SPILL is followed by a RELOAD of the same
-// slot across independent instructions, clear isKill so PEI emits an in-place
-// restore instead of the full reload sequence.
+// Forward private spill-slot values within a block before PEI. Lower
+// single-use dynamic pair slots to balanced saves when SP is unobserved.
 //
 //===----------------------------------------------------------------------===//
 
 #include "V6Clang.h"
 #include "MCTargetDesc/V6ClangMCTargetDesc.h"
 #include "llvm/ADT/DenseMap.h"
+#include "llvm/ADT/DenseSet.h"
+#include "llvm/ADT/STLExtras.h"
+#include "llvm/CodeGen/LivePhysRegs.h"
+#include "llvm/CodeGen/MachineFrameInfo.h"
 #include "llvm/CodeGen/MachineFunctionPass.h"
 #include "llvm/CodeGen/MachineInstrBuilder.h"
 #include "llvm/CodeGen/MachineRegisterInfo.h"
 #include "llvm/CodeGen/TargetInstrInfo.h"
 #include "llvm/CodeGen/TargetRegisterInfo.h"
 #include "llvm/CodeGen/TargetSubtargetInfo.h"
+#include "llvm/IR/Function.h"
 #include "llvm/Support/CommandLine.h"
 
 #define DEBUG_TYPE "v6clang-spill-forwarding"
@@ -51,231 +49,206 @@ private:
   const TargetInstrInfo *TII = nullptr;
   const TargetRegisterInfo *TRI = nullptr;
 
-  /// Map frame-index → physical register that currently holds the slot value.
-  DenseMap<int, MCPhysReg> Avail;
-
-  /// Remove all Avail entries where the tracked register overlaps Reg.
-  void invalidateReg(MCPhysReg Reg) {
-    SmallVector<int, 4> ToErase;
-    for (auto &KV : Avail) {
-      MCPhysReg Tracked = KV.second;
-      if (Tracked == Reg || TRI->regsOverlap(Tracked, Reg))
-        ToErase.push_back(KV.first);
-    }
-    for (int FI : ToErase)
-      Avail.erase(FI);
-  }
-
-  /// Check if Opc is a SPILL pseudo.
-  static bool isSpill(unsigned Opc) {
-    return Opc == V6Clang::V6CLANG_SPILL8 || Opc == V6Clang::V6CLANG_SPILL16;
-  }
-
-  /// Check if Opc is a RELOAD pseudo.
-  static bool isReload(unsigned Opc) {
-    return Opc == V6Clang::V6CLANG_RELOAD8 || Opc == V6Clang::V6CLANG_RELOAD16;
-  }
-
-  /// Check if Opc is 16-bit (SPILL16 or RELOAD16).
-  static bool is16Bit(unsigned Opc) {
-    return Opc == V6Clang::V6CLANG_SPILL16 || Opc == V6Clang::V6CLANG_RELOAD16;
-  }
-
   bool processBlock(MachineBasicBlock &MBB);
+  bool foldStackSaves(MachineFunction &MF);
 };
 
 } // end anonymous namespace
 
 char V6ClangSpillForwarding::ID = 0;
 
+static bool isSpill(unsigned Opc) {
+  return Opc == V6Clang::V6CLANG_SPILL8 || Opc == V6Clang::V6CLANG_SPILL16;
+}
+
+static bool isReload(unsigned Opc) {
+  return Opc == V6Clang::V6CLANG_RELOAD8 || Opc == V6Clang::V6CLANG_RELOAD16;
+}
+
+static bool isPair(unsigned Opc) {
+  return Opc == V6Clang::V6CLANG_SPILL16 || Opc == V6Clang::V6CLANG_RELOAD16;
+}
+
+static bool isPrivateSlotAccess(const MachineInstr &MI) {
+  if ((!isSpill(MI.getOpcode()) && !isReload(MI.getOpcode())) ||
+      MI.getNumOperands() != 3 || MI.isBundled() ||
+      MI.getPreInstrSymbol() || MI.getPostInstrSymbol() ||
+      !MI.memoperands_empty() || !MI.getOperand(1).isFI() ||
+      MI.getOperand(0).isUndef())
+    return false;
+  int FI = MI.getOperand(1).getIndex();
+  return FI >= 0 && MI.getMF()->getFrameInfo().isSpillSlotObjectIndex(FI);
+}
+
+static bool isBarrier(const MachineInstr &MI) {
+  return MI.isCall() || MI.isTerminator() || MI.isInlineAsm() || MI.isBundled() ||
+         (MI.hasUnmodeledSideEffects() && MI.getOpcode() != V6Clang::MOVrr);
+}
+
+// Do not rely solely on RA's dead bit. Never infer a pair overwrite from
+// a single byte def, or look past a read (including a tied/implicit use).
+static bool overwritten(const MachineInstr &Reload,
+                        const TargetRegisterInfo *TRI) {
+  Register Dst = Reload.getOperand(0).getReg();
+  auto I = std::next(Reload.getIterator());
+  for (unsigned N = 0; I != Reload.getParent()->instr_end() && N < 16; ++I, ++N) {
+    if (I->isDebugInstr())
+      continue;
+    if ((!isPrivateSlotAccess(*I) && isBarrier(*I)) ||
+        I->readsRegister(Dst, TRI))
+      return false;
+    if (I->definesRegister(Dst, TRI))
+      return true;
+  }
+  return false;
+}
+
 bool V6ClangSpillForwarding::processBlock(MachineBasicBlock &MBB) {
+  // Keep all surviving copies: after a forwarded reload the original
+  // source may be overwritten while the new destination remains available.
+  struct Copies {
+    bool Pair = false;
+    SmallVector<Register, 3> Regs;
+  };
+  DenseMap<int, Copies> Avail;
   bool Changed = false;
-  Avail.clear();
+  auto Invalidate = [&](const MachineInstr &MI) {
+    for (auto &KV : Avail)
+      llvm::erase_if(KV.second.Regs,
+                     [&](Register R) { return MI.modifiesRegister(R, TRI); });
+  };
 
-  for (MachineBasicBlock::iterator MII = MBB.begin(), MIE = MBB.end();
-       MII != MIE; /* advanced below */) {
-    MachineInstr &MI = *MII;
+  for (MachineInstr &MI : llvm::make_early_inc_range(MBB)) {
+    if (MI.isDebugInstr())
+      continue;
+    if (!isPrivateSlotAccess(MI)) {
+      if (isBarrier(MI) || MI.mayStore())
+        Avail.clear();
+      else
+        Invalidate(MI);
+      continue;
+    }
+
     unsigned Opc = MI.getOpcode();
+    int FI = MI.getOperand(1).getIndex();
+    Register Reg = MI.getOperand(0).getReg();
+    Copies &Slot = Avail[FI];
+    if (Slot.Regs.empty() || Slot.Pair != isPair(Opc)) {
+      Slot.Regs.clear();
+      Slot.Pair = isPair(Opc);
+    }
 
-    // --- SPILL ---
+    if (isReload(Opc) && (MI.getOperand(0).isDead() || overwritten(MI, TRI))) {
+      MI.eraseFromParent();
+      Changed = true;
+      continue;
+    }
+    if (llvm::is_contained(Slot.Regs, Reg)) {
+      MI.eraseFromParent();
+      Changed = true;
+      continue;
+    }
     if (isSpill(Opc)) {
-      Register SrcReg = MI.getOperand(0).getReg();
-      int FI = MI.getOperand(1).getIndex();
-      bool IsKill = MI.getOperand(0).isKill();
+      // A kill does not destroy the bits. Recompute it after forwarding
+      // so PEI preserves a newly live source (notably H, L and HL).
+      Slot.Regs.clear();
+      Slot.Regs.push_back(Reg);
+      continue;
+    }
 
-      // Redundant store: slot already holds this register's value.
-      {
-        auto It = Avail.find(FI);
-        if (It != Avail.end() && It->second == SrcReg) {
-          // Slot already contains this value — erase the SPILL.
-          MII = MBB.erase(&MI);
-          Changed = true;
-          continue;
-        }
+    Invalidate(MI);
+    if (!Slot.Regs.empty()) {
+      Register Src = Slot.Regs.front();
+      auto Move = [&](Register D, Register S) {
+        BuildMI(MBB, MI, MI.getDebugLoc(), TII->get(V6Clang::MOVrr), D).addReg(S);
+      };
+      if (Slot.Pair) {
+        for (unsigned Sub : {V6Clang::sub_lo, V6Clang::sub_hi})
+          Move(TRI->getSubReg(Reg, Sub), TRI->getSubReg(Src, Sub));
+      } else {
+        Move(Reg, Src);
       }
+      MI.eraseFromParent();
+      Changed = true;
+    }
+    Slot.Regs.push_back(Reg);
+  }
+  return Changed;
+}
 
-      if (IsKill) {
-        // A killed register still holds its bits until overwritten. Extend
-        // its life only through independent instructions in this block.
-        auto NextIt = std::next(MII);
-        while (NextIt != MIE &&
-               (NextIt->getOpcode() == V6Clang::MOVrr ||
-                (!NextIt->mayLoadOrStore() && !NextIt->isTerminator() &&
-                 !NextIt->isCall() && !NextIt->hasUnmodeledSideEffects())) &&
-               !NextIt->readsRegister(SrcReg, TRI) &&
-               !NextIt->modifiesRegister(SrcReg, TRI))
-          ++NextIt;
-        if (NextIt != MIE && isReload(NextIt->getOpcode())) {
-          int ReloadFI = NextIt->getOperand(1).getIndex();
-          if (ReloadFI == FI && is16Bit(Opc) == is16Bit(NextIt->getOpcode())) {
-            Register DstReg = NextIt->getOperand(0).getReg();
-            // Clear isKill so PEI emits in-place restore for SPILL.
-            MI.getOperand(0).setIsKill(false);
+// A dynamic SPILL16/RELOAD16 expands to two address calculations plus
+// memory traffic and possibly scratch saves. A private slot with exactly
+// these two references can instead live on the hardware stack. Match
+// inside-out; any other frame access or SP observer abandons open saves.
+bool V6ClangSpillForwarding::foldStackSaves(MachineFunction &MF) {
+  MachineFrameInfo &Frame = MF.getFrameInfo();
+  DenseMap<int, unsigned> Refs;
+  DenseSet<int> ReadSlots;
+  for (const MachineBasicBlock &MBB : MF)
+    for (const MachineInstr &MI : MBB.instrs())
+      for (const MachineOperand &MO : MI.operands())
+        if (MO.isFI()) {
+          ++Refs[MO.getIndex()];
+          if (!isSpill(MI.getOpcode()) || !isPrivateSlotAccess(MI))
+            ReadSlots.insert(MO.getIndex());
+        }
 
-            if (DstReg == SrcReg) {
-              // Same register — just erase the RELOAD.
-              MBB.erase(&*NextIt);
-            } else if (is16Bit(Opc)) {
-              // 16-bit cross-register: replace RELOAD with 2 MOVs.
-              MCPhysReg SrcLo = TRI->getSubReg(SrcReg, V6Clang::sub_lo);
-              MCPhysReg SrcHi = TRI->getSubReg(SrcReg, V6Clang::sub_hi);
-              MCPhysReg DstLo = TRI->getSubReg(DstReg, V6Clang::sub_lo);
-              MCPhysReg DstHi = TRI->getSubReg(DstReg, V6Clang::sub_hi);
-              DebugLoc DL = NextIt->getDebugLoc();
-              BuildMI(MBB, NextIt, DL, TII->get(V6Clang::MOVrr))
-                  .addReg(DstLo, RegState::Define)
-                  .addReg(SrcLo);
-              BuildMI(MBB, NextIt, DL, TII->get(V6Clang::MOVrr))
-                  .addReg(DstHi, RegState::Define)
-                  .addReg(SrcHi);
-              MBB.erase(&*NextIt);
-              // MOVs clobber DstReg's prior contents — drop stale entries.
-              invalidateReg(DstReg);
-            } else {
-              // 8-bit cross-register: replace RELOAD with 1 MOV.
-              DebugLoc DL = NextIt->getDebugLoc();
-              BuildMI(MBB, NextIt, DL, TII->get(V6Clang::MOVrr))
-                  .addReg(DstReg, RegState::Define)
-                  .addReg(SrcReg);
-              MBB.erase(&*NextIt);
-              invalidateReg(DstReg);
-            }
-
-            Avail[FI] = SrcReg;
-            Changed = true;
-            ++MII; // advance past the SPILL (RELOAD already erased)
+  bool Changed = false;
+  for (MachineBasicBlock &MBB : MF) {
+    SmallVector<MachineInstr *, 4> Saves;
+    bool Local = false;
+    for (MachineInstr &MI : llvm::make_early_inc_range(MBB)) {
+      if (MI.isDebugInstr())
+        continue;
+      // Forwarding can leave only writes. Eliminate these before selecting
+      // patch sites, retaining any slot with a non-spill use (including DBG).
+      if (isSpill(MI.getOpcode()) && isPrivateSlotAccess(MI) &&
+          !ReadSlots.contains(MI.getOperand(1).getIndex())) {
+        MI.eraseFromParent();
+        Local = true;
+        continue;
+      }
+      if (isPair(MI.getOpcode()) && isPrivateSlotAccess(MI)) {
+        int FI = MI.getOperand(1).getIndex();
+        // Static slots have size zero. Do not introduce dynamic saves for
+        // those, or remove slots with other references (including debug).
+        if (Refs.lookup(FI) == 2 && Frame.getObjectSize(FI) == 2) {
+          if (isSpill(MI.getOpcode())) {
+            Saves.push_back(&MI);
+            continue;
+          }
+          if (!Saves.empty() && Saves.back()->getOperand(1).getIndex() == FI) {
+            MachineInstr *Save = Saves.pop_back_val();
+            BuildMI(MBB, *Save, Save->getDebugLoc(), TII->get(V6Clang::PUSH))
+                .addReg(Save->getOperand(0).getReg());
+            BuildMI(MBB, MI, MI.getDebugLoc(), TII->get(V6Clang::POP),
+                    MI.getOperand(0).getReg());
+            Save->eraseFromParent();
+            MI.eraseFromParent();
+            Frame.RemoveStackObject(FI);
+            Local = true;
             continue;
           }
         }
-
-        // No safe reload to forward to.
-        Avail.erase(FI);
-        ++MII;
-        continue;
       }
-
-      // Normal spill (not kill): record mapping.
-      Avail[FI] = SrcReg;
-      ++MII;
-      continue;
+      if (isBarrier(MI) || MI.mayLoadOrStore() || MI.isPseudo() ||
+          MI.readsRegister(V6Clang::SP, TRI) ||
+          MI.modifiesRegister(V6Clang::SP, TRI) ||
+          llvm::any_of(MI.operands(), [](const MachineOperand &MO) {
+            return MO.isFI();
+          }))
+        Saves.clear();
     }
-
-    // --- RELOAD ---
-    if (isReload(Opc)) {
-      Register DstReg = MI.getOperand(0).getReg();
-      int FI = MI.getOperand(1).getIndex();
-
-      // Dead reload elimination: if the destination operand is marked dead,
-      // the reloaded value is unused.  The pseudo's only other effect is an
-      // implicit-def of FLAGS (from the DAD SP used to address the slot),
-      // but that effect is purely an artifact of how stack access is
-      // implemented on V6CLANG — semantically a reload is flag-preserving.
-      // Erasing dead reloads is critical for correctness: if a dead reload
-      // is left between a flag-setting compare and a conditional branch,
-      // the DAD SP in its post-PEI expansion clobbers CY and the branch
-      // reads the wrong flag.
-      if (MI.getOperand(0).isDead()) {
-        MII = MBB.erase(&MI);
-        Changed = true;
-        continue;
-      }
-
-      auto It = Avail.find(FI);
-      if (It != Avail.end()) {
-        MCPhysReg SrcReg = It->second;
-
-        if (SrcReg == DstReg) {
-          // Same register — erase the RELOAD entirely.
-          MII = MBB.erase(&MI);
-          Changed = true;
-          continue;
-        }
-
-        if (is16Bit(Opc)) {
-          // 16-bit forwarding: replace with 2 MOVs.
-          MCPhysReg SrcLo = TRI->getSubReg(SrcReg, V6Clang::sub_lo);
-          MCPhysReg SrcHi = TRI->getSubReg(SrcReg, V6Clang::sub_hi);
-          MCPhysReg DstLo = TRI->getSubReg(DstReg, V6Clang::sub_lo);
-          MCPhysReg DstHi = TRI->getSubReg(DstReg, V6Clang::sub_hi);
-          DebugLoc DL = MI.getDebugLoc();
-          BuildMI(MBB, MII, DL, TII->get(V6Clang::MOVrr))
-              .addReg(DstLo, RegState::Define)
-              .addReg(SrcLo);
-          BuildMI(MBB, MII, DL, TII->get(V6Clang::MOVrr))
-              .addReg(DstHi, RegState::Define)
-              .addReg(SrcHi);
-          MII = MBB.erase(&MI);
-          Changed = true;
-
-          // Writing to DstReg invalidates any stale Avail entry that
-          // mapped some other slot to DstReg (or an overlapping reg).
-          invalidateReg(DstReg);
-          // Now DstReg also holds the slot value.
-          Avail[FI] = SrcReg; // keep original source as canonical
-          continue;
-        }
-
-        // 8-bit forwarding: replace with 1 MOV.
-        DebugLoc DL = MI.getDebugLoc();
-        BuildMI(MBB, MII, DL, TII->get(V6Clang::MOVrr))
-            .addReg(DstReg, RegState::Define)
-            .addReg(SrcReg);
-        MII = MBB.erase(&MI);
-        Changed = true;
-        invalidateReg(DstReg);
-        continue;
-      }
-
-      // No forwarding possible — the RELOAD stays, but now DstReg
-      // holds the slot value. The original RELOAD writes DstReg, so
-      // any stale Avail entry tracking DstReg must be cleared first.
-      invalidateReg(DstReg);
-      Avail[FI] = DstReg;
-      ++MII;
-      continue;
+    if (Local) {
+      recomputeLivenessFlags(MBB);
+      Changed = true;
     }
-
-    // --- CALL ---
-    if (MI.isCall()) {
-      Avail.clear();
-      ++MII;
-      continue;
-    }
-
-    // --- Other instructions: invalidate on register defs ---
-    for (const MachineOperand &MO : MI.operands()) {
-      if (MO.isReg() && MO.isDef() && MO.getReg().isPhysical())
-        invalidateReg(MO.getReg());
-    }
-
-    ++MII;
   }
-
   return Changed;
 }
 
 bool V6ClangSpillForwarding::runOnMachineFunction(MachineFunction &MF) {
-  if (DisableSpillForwarding)
+  if (DisableSpillForwarding || !MF.getRegInfo().tracksLiveness())
     return false;
 
   TII = MF.getSubtarget().getInstrInfo();
@@ -283,8 +256,13 @@ bool V6ClangSpillForwarding::runOnMachineFunction(MachineFunction &MF) {
 
   bool Changed = false;
   for (MachineBasicBlock &MBB : MF)
-    Changed |= processBlock(MBB);
+    if (processBlock(MBB)) {
+      recomputeLivenessFlags(MBB);
+      Changed = true;
+    }
 
+  if (!MF.getFunction().hasOptNone() && MF.getFrameInfo().getObjectIndexEnd())
+    Changed |= foldStackSaves(MF);
   return Changed;
 }
 

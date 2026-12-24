@@ -8,6 +8,7 @@
 //===----------------------------------------------------------------------===//
 
 #include "V6Clang.h"
+#include "V6ClangRegisterInfo.h"
 #include "MCTargetDesc/V6ClangMCTargetDesc.h"
 #include "llvm/CodeGen/MachineFunctionPass.h"
 #include "llvm/CodeGen/MachineInstrBuilder.h"
@@ -228,6 +229,42 @@ bool V6ClangAccumulatorPlanning::runOnMachineFunction(MachineFunction &MF) {
   const auto &TII = *MF.getSubtarget().getInstrInfo();
   for (MachineBasicBlock &MBB : MF) {
     Changed |= streamRecordStores(MBB, TII);
+    // A sentinel byte dies in the zero test. Keeping it in A avoids
+    // saving a live-through accumulator on each trip around the scan.
+    auto &MRI = MF.getRegInfo();
+    for (MachineInstr &MI : MBB) {
+      if (MI.getOpcode() == V6Clang::V6CLANG_CMP_M_P) {
+        Register Ptr = MI.getOperand(1).getReg();
+        if (Ptr.isVirtual() && MRI.isSSA() && MRI.getVRegDef(Ptr) &&
+            MRI.getVRegDef(Ptr)->isPHI() &&
+            MRI.getVRegDef(Ptr)->getParent() == &MBB &&
+            MRI.constrainRegClass(Ptr, &V6Clang::GR16PtrRegClass))
+          Changed = true;
+      }
+      // LDAX needs A. Do not allocate the saved byte of an exchange to
+      // the same accumulator the second load is about to overwrite.
+      if (MI.getOpcode() == V6Clang::V6CLANG_LOAD8_P && MBB.isSuccessor(&MBB)) {
+        auto Next = std::next(MI.getIterator());
+        Register Saved = MI.getOperand(0).getReg();
+        if (Next != MBB.instr_end() && Next->getOpcode() == V6Clang::V6CLANG_LOAD8_P &&
+            Saved.isVirtual() && MRI.hasOneNonDBGUse(Saved) &&
+            MRI.use_instr_nodbg_begin(Saved)->getOpcode() == V6Clang::V6CLANG_STORE8_P &&
+            MRI.constrainRegClass(Saved, &V6Clang::GR8NoARegClass))
+          Changed = true;
+      }
+      if (MI.getOpcode() != V6Clang::V6CLANG_CMP8_ZERO ||
+          !MBB.isSuccessor(&MBB) || !MRI.isSSA())
+        continue;
+      Register R = MI.getOperand(0).getReg();
+      if (!R.isVirtual() || !MRI.hasOneNonDBGUse(R) ||
+          MI.getOperand(0).getSubReg())
+        continue;
+      auto *Load = MRI.getVRegDef(R);
+      if (Load && Load->getOpcode() == V6Clang::V6CLANG_LOAD8_P &&
+          Load->getParent() == &MBB && std::next(Load->getIterator()) == MI.getIterator() &&
+          MRI.constrainRegClass(R, &V6Clang::AccRegClass))
+        Changed = true;
+    }
     auto Br = MBB.getFirstTerminator();
     if (Br != MBB.end() && foldDistanceBranch(MBB, *Br, TII)) {
       Changed = true;

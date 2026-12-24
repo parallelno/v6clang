@@ -25,12 +25,15 @@
 
 #include "V6Clang.h"
 #include "llvm/Analysis/ScalarEvolution.h"
+#include "llvm/Analysis/ValueTracking.h"
 #include "llvm/IR/Function.h"
 #include "llvm/IR/Instructions.h"
 #include "llvm/IR/IRBuilder.h"
 #include "llvm/IR/PatternMatch.h"
 #include "llvm/Pass.h"
 #include "llvm/Support/CommandLine.h"
+#include "llvm/Support/KnownBits.h"
+#include <tuple>
 
 using namespace llvm;
 using namespace PatternMatch;
@@ -316,6 +319,135 @@ static bool narrowMaskedRecurrence(PHINode *PN) {
   return true;
 }
 
+// LSR can split a byte index into a countdown and a second word-sized
+// recurrence starting at -1, distributing the increment into its users.
+// Recover the original index in register-bound arithmetic loops.
+static bool mergeCounters(BasicBlock &BB) {
+  auto *Br = dyn_cast<BranchInst>(BB.getTerminator());
+  if (!Br || !Br->isConditional() || Br->getSuccessor(0) == Br->getSuccessor(1) ||
+      llvm::any_of(BB, [](Instruction &I) { return I.mayReadOrWriteMemory(); }))
+    return false;
+  auto *Cmp = dyn_cast<ICmpInst>(Br->getCondition());
+  if (!Cmp || !Cmp->isEquality() || !Cmp->hasOneUse() ||
+      Br->getSuccessor(Cmp->getPredicate() == ICmpInst::ICMP_EQ ? 1 : 0) != &BB ||
+      !match(Cmp->getOperand(1), m_Zero()))
+    return false;
+  auto *Dec = dyn_cast<BinaryOperator>(Cmp->getOperand(0));
+  if (!Dec || Dec->getParent() != &BB || !Dec->getType()->isIntegerTy(8) ||
+      !Dec->hasNUses(2) || !isa<PHINode>(Dec->getOperand(0)) ||
+      !match(Dec, m_Add(m_Value(), m_AllOnes())))
+    return false;
+  auto *Count = cast<PHINode>(Dec->getOperand(0));
+  if (Count->getParent() != &BB || Count->getNumIncomingValues() != 2 ||
+      !Count->hasOneUse() || Count->getIncomingValueForBlock(&BB) != Dec)
+    return false;
+  BasicBlock *Pre = Count->getIncomingBlock(Count->getIncomingBlock(0) == &BB ? 1 : 0);
+  auto *Limit = dyn_cast<ConstantInt>(Count->getIncomingValueForBlock(Pre));
+  if (!Limit || Limit->isZero())
+    return false;
+  for (PHINode &Word : BB.phis()) {
+    if (!Word.getType()->isIntegerTy(16) ||
+        !match(Word.getIncomingValueForBlock(Pre), m_AllOnes()))
+      continue;
+    auto *Inc = dyn_cast<BinaryOperator>(Word.getIncomingValueForBlock(&BB));
+    if (!Inc || Inc->getParent() != &BB ||
+        !match(Inc, m_Add(m_Specific(&Word), m_One())))
+      continue;
+    IRBuilder<> B(BB.getFirstNonPHI());
+    Count->setIncomingValueForBlock(Pre, B.getInt8(0));
+    Value *Index = B.CreateZExt(Count, Word.getType());
+    Value *Previous = B.CreateSub(Index, B.getInt16(1));
+    Inc->replaceAllUsesWith(Index);
+    Inc->eraseFromParent();
+    Word.replaceAllUsesWith(Previous);
+    Word.eraseFromParent();
+    Dec->dropPoisonGeneratingFlags();
+    Dec->setOperand(1, B.getInt8(1));
+    Cmp->setOperand(1, Limit);
+    // Share reassociated wrapping sums, e.g. a+(b+c) and (a+b)+c.
+    // Only the earlier, unflagged expression may replace the later one.
+    DenseMap<std::tuple<Value *, Value *, Value *>, Value *> Sums;
+    DenseMap<Value *, Value *> Indexed;
+    auto Reuse = [&](BasicBlock &Block) {
+      for (Instruction &I : make_early_inc_range(Block)) {
+        if (I.getOpcode() != Instruction::Add || !I.getType()->isIntegerTy(16) ||
+            I.hasNoUnsignedWrap() || I.hasNoSignedWrap())
+          continue;
+        Value *Other = nullptr;
+        if (match(&I, m_c_Add(m_Specific(Index), m_Value(Other)))) {
+          auto [It, New] = Indexed.try_emplace(Other, &I);
+          if (!New) {
+            I.replaceAllUsesWith(It->second);
+            I.eraseFromParent();
+          }
+          continue;
+        }
+        if (match(&I, m_Add(m_c_Add(m_Specific(Previous), m_Value(Other)), m_One()))) {
+          I.setOperand(0, Other);
+          I.setOperand(1, Index);
+          Indexed.try_emplace(Other, &I);
+          continue;
+        }
+        for (unsigned N : {0u, 1u}) {
+          auto *Inner = dyn_cast<BinaryOperator>(I.getOperand(N));
+          if (!Inner || Inner->getOpcode() != Instruction::Add ||
+              Inner->hasNoUnsignedWrap() || Inner->hasNoSignedWrap())
+            continue;
+          SmallVector<Value *, 3> Key{Inner->getOperand(0), Inner->getOperand(1),
+                                      I.getOperand(1 - N)};
+          llvm::sort(Key, std::less<Value *>());
+          auto [It, New] = Sums.try_emplace(std::make_tuple(Key[0], Key[1], Key[2]), &I);
+          if (!New && It->second != &I) {
+            I.replaceAllUsesWith(It->second);
+            I.eraseFromParent();
+          }
+          break;
+        }
+      }
+    };
+    Reuse(BB);
+    auto *Exit = Br->getSuccessor(Br->getSuccessor(0) == &BB ? 1 : 0);
+    if (Exit->getSinglePredecessor() == &BB)
+      Reuse(*Exit);
+    for (Instruction &I : make_early_inc_range(llvm::reverse(BB)))
+      if (I.use_empty() && (I.getOpcode() == Instruction::Add || &I == Previous))
+        I.eraseFromParent();
+    return true;
+  }
+  return false;
+}
+
+static bool narrowMultiplier(BinaryOperator &Mul) {
+  if (Mul.getOpcode() != Instruction::Mul || !Mul.getType()->isIntegerTy(16) ||
+      isa<Constant>(Mul.getOperand(0)) || isa<Constant>(Mul.getOperand(1)))
+    return false;
+
+  Module &M = *Mul.getModule();
+  const DataLayout &DL = M.getDataLayout();
+  for (unsigned I : {1u, 0u}) {
+    Value *V = Mul.getOperand(I);
+    bool Unsigned = computeKnownBits(V, DL).countMinLeadingZeros() >= 8;
+    if (!Unsigned && ComputeNumSignBits(V, DL) < 9)
+      continue;
+    Function *Helper = M.getFunction(Unsigned ? "__v6clang_mul_u8"
+                                             : "__v6clang_mul_s8");
+    // Standalone IR and builds without the header retain normal libcalls.
+    if (!Helper || !Helper->hasFnAttribute("v6clang-rt-helper") ||
+        Helper->getFunctionType() != FunctionType::get(
+            Mul.getType(), {Mul.getType(), Type::getInt8Ty(M.getContext())}, false))
+      continue;
+    IRBuilder<> B(&Mul);
+    // The runtime parameters are noundef, unlike speculative arithmetic.
+    Value *Byte = B.CreateFreeze(B.CreateTrunc(V, B.getInt8Ty()));
+    Value *Word = B.CreateFreeze(Mul.getOperand(1 - I));
+    CallInst *Product = B.CreateCall(Helper, {Word, Byte});
+    Mul.replaceAllUsesWith(Product);
+    Mul.eraseFromParent();
+    return true;
+  }
+  return false;
+}
+
 bool V6ClangTypeNarrowing::runOnFunction(Function &F) {
   if (DisableTypeNarrowing)
     return false;
@@ -386,6 +518,14 @@ bool V6ClangTypeNarrowing::runOnFunction(Function &F) {
           ZExts.push_back(ZExt);
   for (ZExtInst *ZExt : ZExts)
     Changed |= tryNarrowZext(ZExt);
+
+  if (!F.hasOptSize() && !F.hasOptNone())
+    for (BasicBlock &BB : F) {
+      Changed |= mergeCounters(BB);
+      for (Instruction &I : make_early_inc_range(BB))
+        if (auto *BO = dyn_cast<BinaryOperator>(&I))
+          Changed |= narrowMultiplier(*BO);
+    }
 
   return Changed;
 }

@@ -11,7 +11,7 @@ Cycle counts and ROM sizes for pure-C benchmarks compiled with each i8080-capabl
 | bsort | **97 B** / <span style="color:gray">3,297,044 cc</span> (**1.00x**) | **97 B** / <span style="color:gray">3,297,044 cc</span> (**1.00x**) | **97 B** / <span style="color:gray">3,297,044 cc</span> (**1.00x**) | **212 B** / <span style="color:gray">10,908,100 cc</span> (**3.31x**) | **1204 B** / <span style="color:gray">24,400,688 cc</span> (**7.40x**) |
 | sieve | **214 B** / <span style="color:gray">4,119,096 cc</span> (**1.00x**) | **199 B** / <span style="color:gray">4,319,088 cc</span> (**1.05x**) | **199 B** / <span style="color:gray">4,319,088 cc</span> (**1.05x**) | **195 B** / <span style="color:gray">5,158,148 cc</span> (**1.25x**) | **9135 B** / <span style="color:gray">11,444,112 cc</span> (**2.78x**) |
 | fib_crc | **158 B** / <span style="color:gray">53,272 cc</span> (**1.00x**) | **158 B** / <span style="color:gray">53,272 cc</span> (**1.00x**) | **158 B** / <span style="color:gray">53,272 cc</span> (**1.00x**) | **308 B** / <span style="color:gray">268,204 cc</span> (**5.03x**) | **1155 B** / <span style="color:gray">284,048 cc</span> (**5.33x**) |
-| fannkuch | **318 B** / <span style="color:gray">25,335,884 cc</span> (**1.00x**) | **321 B** / <span style="color:gray">25,385,468 cc</span> (**1.00x**) | **318 B** / <span style="color:gray">25,335,884 cc</span> (**1.00x**) | **373 B** / <span style="color:gray">32,033,296 cc</span> (**1.26x**) | **1440 B** / <span style="color:gray">59,145,260 cc</span> (**2.33x**) |
+| fannkuch | **315 B** / <span style="color:gray">24,196,364 cc</span> (**1.00x**) | **318 B** / <span style="color:gray">24,245,948 cc</span> (**1.00x**) | **315 B** / <span style="color:gray">24,196,364 cc</span> (**1.00x**) | **373 B** / <span style="color:gray">32,033,296 cc</span> (**1.32x**) | **1440 B** / <span style="color:gray">59,145,260 cc</span> (**2.44x**) |
 | lfsr16 | **90 B** / <span style="color:gray">730,452 cc</span> (**1.00x**) | **90 B** / <span style="color:gray">730,452 cc</span> (**1.00x**) | **90 B** / <span style="color:gray">730,452 cc</span> (**1.00x**) | **176 B** / <span style="color:gray">2,623,212 cc</span> (**3.59x**) | **1019 B** / <span style="color:gray">4,473,860 cc</span> (**6.12x**) |
 
 All compilers produced the same checksum byte per program (`bsort`=0x98, `sieve`=0xEC, `fib_crc`=0x2B, `fannkuch`=0x10, `lfsr16`=0x1D), confirming the ROMs are functionally equivalent.
@@ -50,7 +50,7 @@ Subtracted `k_none` image sizes: V6CLANG -O2: 35 B, x80cc -O2: 252 B, x80cc -O3:
 | k_fill | 31 B / 24,636 | 36 B / 30,840 | 36 B / 30,840 | 0.80x | `0x7F80` |
 | k_bytes | 51 B / 21,308 | 40 B / 24,468 | 60 B / 22,036 | 0.97x | `0x005A` |
 | k_crc | 52 B / 38,008 | 46 B / 44,472 | 46 B / 42,680 | 0.89x | `0x0000` |
-| k_sort | 219 B / 183,456 | 269 B / 192,784 | 213 B / 179,472 | 1.02x | `0x06A0` |
+| k_sort | 197 B / 160,544 | 269 B / 192,784 | 213 B / 179,472 | 0.89x | `0x06A0` |
 | k_sieve | 126 B / 284,676 | 96 B / 291,188 | 96 B / 291,188 | 0.98x | `0x00AC` |
 | k_string | 129 B / 60,156 | 0 B / folded | 0 B / folded | - | `0x2310` |
 | k_muldiv | 0 B / folded | 0 B / folded | 0 B / folded | - | `0xE5E1` |
@@ -60,12 +60,12 @@ Subtracted `k_none` image sizes: V6CLANG -O2: 35 B, x80cc -O2: 252 B, x80cc -O3:
 | k_memset | 91 B / 32,268 | 55 B / 52,056 | 55 B / 52,056 | 0.62x | `0x0855` |
 | k_columns | 102 B / 174,224 | 100 B / 196,308 | 100 B / 196,308 | 0.89x | `0x1E00` |
 | k_bits | 157 B / 104,012 | 113 B / 118,400 | 113 B / 118,400 | 0.88x | `0xCD14` |
-| k_strings | 394 B / 299,580 | 237 B / 191,812 | 320 B / 194,884 | 1.54x | `0xFF4E` |
-| k_structs | 545 B / 107,472 | 339 B / 104,232 | 366 B / 89,052 | 1.21x | `0xE82A` |
-| k_longs | 318 B / 94,232 | 233 B / 63,356 | 254 B / 63,328 | 1.49x | `0x6353` |
-| k_pressure | 497 B / 64,340 | 371 B / 48,032 | 371 B / 48,032 | 1.34x | `0x20C7` |
+| k_strings | 369 B / 187,688 | 237 B / 191,812 | 320 B / 194,884 | 0.96x | `0xFF4E` |
+| k_structs | 418 B / 71,020 | 339 B / 104,232 | 366 B / 89,052 | 0.80x | `0xE82A` |
+| k_longs | 221 B / 60,200 | 233 B / 63,356 | 254 B / 63,328 | 0.95x | `0x6353` |
+| k_pressure | 379 B / 46,540 | 371 B / 48,032 | 371 B / 48,032 | 0.97x | `0x20C7` |
 
-**Geometric mean V6CLANG -O2 / x80cc -O3: 0.989x** across 13 kernels timed on both compilers (excluding compile-time-folded results).
+**Geometric mean V6CLANG -O2 / x80cc -O3: 0.862x** across 13 kernels timed on both compilers (excluding compile-time-folded results).
 
 ## Decompression workloads
 
@@ -77,9 +77,9 @@ Full ROM includes packed data. Executable code includes startup and linked routi
 
 | Workload | Compiler | Full ROM | Executable code | Cycles | Output check |
 |---|---|---:|---:|---:|---|
-| LZ4 RAM-disk unpacker | V6CLANG | 36,039 B | 645 B | 7,163,160 | PASS |
+| LZ4 RAM-disk unpacker | V6CLANG | 36,025 B | 631 B | 7,119,936 | PASS |
 | LZ4 RAM-disk unpacker | x80cc | 35,981 B | 585 B | 7,415,772 | PASS |
-| Fixed-point JPEG renderer | V6CLANG | 4,773 B | 3,129 B | 144,380,364 | PASS |
+| Fixed-point JPEG renderer | V6CLANG | 4,726 B | 3,082 B | 75,461,396 | PASS |
 | Fixed-point JPEG renderer | x80cc | 5,346 B | 3,700 B | 91,712,924 | PASS |
 
 ## Reproducing

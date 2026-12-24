@@ -1,0 +1,43 @@
+# Keep the labelled patch site. Drop a write-back of its own value and
+# an immediate reread, then discard a reload overwritten before use.
+# CHECK-LABEL: patch_word:
+# CHECK: SHLD [[SLOT:\.LLo61_[0-9]+]]+1
+# CHECK-NEXT: [[SLOT]]:
+# CHECK-NEXT: LXI H, 0
+# CHECK-NEXT: MOV A, L
+# CHECK-NEXT: LXI H, 0x2a
+# CHECK-NEXT: MOV B, L
+# CHECK-NEXT: LHLD [[SLOT]]+1
+# CHECK-NEXT: MVI H, 7
+# CHECK-NEXT: RET
+# FORWARD-LABEL: patch_word:
+# FORWARD: SHLD [[SLOT:\.LLo61_[0-9]+]]+1
+# FORWARD-NEXT: MOV A, L
+# FORWARD-NEXT: LXI H, 0x2a
+# FORWARD-NEXT: MOV B, L
+# FORWARD-NEXT: [[SLOT]]:
+# FORWARD-NEXT: LXI H, 0
+# FORWARD-NEXT: MVI H, 7
+--- |
+  define i16 @patch_word(i16 %x) norecurse { ret i16 %x }
+...
+---
+name: patch_word
+tracksRegLiveness: true
+stack:
+  - { id: 0, type: spill-slot, size: 2, alignment: 1 }
+body: |
+  bb.0:
+    liveins: $hl
+    V6CLANG_SPILL16 killed $hl, %stack.0, implicit-def $flags
+    $hl = V6CLANG_RELOAD16 %stack.0, implicit-def $flags
+    V6CLANG_SPILL16 $hl, %stack.0, implicit-def $flags
+    $hl = V6CLANG_RELOAD16 %stack.0, implicit-def $flags
+    $a = MOVrr $l
+    $hl = V6CLANG_RELOAD16 %stack.0, implicit-def $flags
+    $hl = LXI 42
+    $b = MOVrr $l
+    $hl = V6CLANG_RELOAD16 %stack.0, implicit-def $flags
+    $h = MVIr 7
+    RET implicit $a, implicit $b, implicit $hl, implicit-def $sp, implicit $sp
+...

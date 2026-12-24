@@ -65,6 +65,8 @@ FunctionPass *createV6ClangRegValueForwardingPass();
 
 /// IR-level optimization pass (M8).
 FunctionPass *createV6ClangTypeNarrowingPass();
+FunctionPass *createV6ClangWideArithmeticPass();
+FunctionPass *createV6ClangSmallCopyPass();
 
 /// IR-level pass: convert loop base+counter to running pointer induction.
 FunctionPass *createV6ClangLoopPointerInductionPass();

@@ -42,8 +42,7 @@ entry:
 ; IPRA:       POP PSW
 
 ; IPRA-LABEL: test_direct:
-; IPRA:       MOV D, H
-; IPRA-NEXT:  MOV E, L
+; IPRA:       XCHG
 ; IPRA-NEXT:  CALL action_b
 ; IPRA-NEXT:  XCHG
 ; IPRA-NEXT:  RET

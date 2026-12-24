@@ -54,6 +54,12 @@ static bool priorClearsCarry(const MachineBasicBlock &MBB,
 V6ClangInstrInfo::V6ClangInstrInfo()
     : V6ClangGenInstrInfo(V6Clang::ADJCALLSTACKDOWN, V6Clang::ADJCALLSTACKUP), RI() {}
 
+static void markXchgUseUndef(MachineInstr *XchgMI, Register Reg) {
+  if (MachineOperand *MO = XchgMI->findRegisterUseOperand(Reg,
+                                                          /*isKill=*/false))
+    MO->setIsUndef(true);
+}
+
 void V6ClangInstrInfo::copyPhysReg(MachineBasicBlock &MBB,
                                 MachineBasicBlock::iterator MI,
                                 const DebugLoc &DL, MCRegister DestReg,
@@ -75,7 +81,7 @@ void V6ClangInstrInfo::copyPhysReg(MachineBasicBlock &MBB,
     if (KillSrc &&
         ((DestReg == V6Clang::HL && SrcReg == V6Clang::DE) ||
          (DestReg == V6Clang::DE && SrcReg == V6Clang::HL))) {
-      BuildMI(MBB, MI, DL, get(V6Clang::XCHG));
+      markXchgUseUndef(BuildMI(MBB, MI, DL, get(V6Clang::XCHG)), DestReg);
       return;
     }
 
@@ -488,12 +494,6 @@ static bool isRegLiveBefore(MachineBasicBlock &MBB,
       return true;
   }
   return false;
-}
-
-static void markXchgUseUndef(MachineInstr *XchgMI, Register Reg) {
-  if (MachineOperand *MO = XchgMI->findRegisterUseOperand(Reg,
-                                                          /*isKill=*/false))
-    MO->setIsUndef(true);
 }
 
 /// Mark all explicit uses of Reg as undef. This is for zero/idempotent idioms
@@ -1000,6 +1000,71 @@ bool V6ClangInstrInfo::expandPostRAPseudo(MachineInstr &MI) const {
   // M7: i16 arithmetic pseudo expansions
   //===------------------------------------------------------------------===//
 
+  case V6Clang::V6CLANG_XOR_SWAP16: {
+    Register Dst = MI.getOperand(0).getReg();
+    Register Lhs = MI.getOperand(1).getReg();
+    Register Rhs = MI.getOperand(2).getReg();
+    if (Dst == Rhs)
+      std::swap(Lhs, Rhs);
+    auto XorByte = [&](Register L, Register R) {
+      BuildMI(MBB, MI, DL, get(V6Clang::MOVrr), V6Clang::A).addReg(L);
+      BuildMI(MBB, MI, DL, get(V6Clang::XRAr), V6Clang::A)
+          .addReg(V6Clang::A).addReg(R);
+    };
+    Register Lo = RI.getSubReg(Dst, V6Clang::sub_lo);
+    Register Hi = RI.getSubReg(Dst, V6Clang::sub_hi);
+    Register LHi = RI.getSubReg(Lhs, V6Clang::sub_hi);
+    Register RHi = RI.getSubReg(Rhs, V6Clang::sub_hi);
+    XorByte(RI.getSubReg(Lhs, V6Clang::sub_lo), RI.getSubReg(Rhs, V6Clang::sub_lo));
+    if (Dst == Lhs) {
+      BuildMI(MBB, MI, DL, get(V6Clang::MOVrr), Lo).addReg(Hi);
+      LHi = Lo;
+      if (Dst == Rhs)
+        RHi = Lo;
+    }
+    BuildMI(MBB, MI, DL, get(V6Clang::MOVrr), Hi).addReg(V6Clang::A);
+    XorByte(LHi, RHi);
+    BuildMI(MBB, MI, DL, get(V6Clang::MOVrr), Lo).addReg(V6Clang::A);
+    MI.eraseFromParent();
+    return true;
+  }
+  case V6Clang::V6CLANG_BSWAP16: {
+    Register Dst = MI.getOperand(0).getReg();
+    Register Src = MI.getOperand(1).getReg();
+    Register Hi = RI.getSubReg(Src, V6Clang::sub_hi);
+    if (Dst == Src) {
+      BuildMI(MBB, MI, DL, get(V6Clang::MOVrr), V6Clang::A).addReg(Hi);
+      Hi = V6Clang::A;
+    }
+    BuildMI(MBB, MI, DL, get(V6Clang::MOVrr), RI.getSubReg(Dst, V6Clang::sub_hi))
+        .addReg(RI.getSubReg(Src, V6Clang::sub_lo));
+    BuildMI(MBB, MI, DL, get(V6Clang::MOVrr), RI.getSubReg(Dst, V6Clang::sub_lo))
+        .addReg(Hi);
+    MI.eraseFromParent();
+    return true;
+  }
+  case V6Clang::V6CLANG_MUL16_CONST: {
+    Register Dst = MI.getOperand(0).getReg();
+    Register Src = MI.getOperand(1).getReg();
+    uint16_t Factor = MI.getOperand(2).getImm();
+    bool SaveHL = Dst != V6Clang::HL &&
+                  (!isRegDeadAfter(MBB, MI.getIterator(), V6Clang::H, &RI) ||
+                   !isRegDeadAfter(MBB, MI.getIterator(), V6Clang::L, &RI));
+    if (SaveHL)
+      BuildMI(MBB, MI, DL, get(V6Clang::PUSH)).addReg(V6Clang::HL);
+    copyPhysReg(MBB, MI, DL, V6Clang::HL, Src, false);
+    for (unsigned Bit = Log2_32(Factor); Bit != 0; --Bit) {
+      BuildMI(MBB, MI, DL, get(V6Clang::DAD)).addReg(V6Clang::HL);
+      if (Factor & (1u << (Bit - 1)))
+        BuildMI(MBB, MI, DL, get(V6Clang::DAD)).addReg(Src);
+    }
+    if (Dst != V6Clang::HL)
+      copyPhysReg(MBB, MI, DL, Dst, V6Clang::HL, false);
+    if (SaveHL)
+      BuildMI(MBB, MI, DL, get(V6Clang::POP), V6Clang::HL);
+    MI.eraseFromParent();
+    return true;
+  }
   case V6Clang::V6CLANG_MUL8_SHIFT_ADD: {
     Register Dst = MI.getOperand(0).getReg();
     Register Src = MI.getOperand(1).getReg();
@@ -2603,11 +2668,20 @@ bool V6ClangInstrInfo::expandPostRAPseudo(MachineInstr &MI) const {
     if (ValReg == V6Clang::HL) {
       emitSHLD();
     } else if (ValReg == V6Clang::DE) {
-      bool HLDead = isRegDeadAtMI(V6Clang::HL, MI, MBB, &RI);
-      BuildMI(MBB, MI, DL, get(V6Clang::XCHG));
+      auto Dead = [&](Register R) {
+        return isRegDeadAfter(MBB, MI.getIterator(), R, &RI);
+      };
+      bool HLDead = Dead(V6Clang::H) && Dead(V6Clang::L);
+      bool DEDead = Dead(V6Clang::D) && Dead(V6Clang::E);
+      MachineInstr *Swap = BuildMI(MBB, MI, DL, get(V6Clang::XCHG));
+      if (HLDead)
+        markXchgUseUndef(Swap, V6Clang::HL);
       emitSHLD();
-      if (!HLDead)
-        BuildMI(MBB, MI, DL, get(V6Clang::XCHG));
+      if (!HLDead || !DEDead) {
+        MachineInstr *Restore = BuildMI(MBB, MI, DL, get(V6Clang::XCHG));
+        if (HLDead)
+          markXchgUseUndef(Restore, V6Clang::DE);
+      }
     } else {
       // val=BC: three-way dispatch on (HLDead, ADead).
       bool HLDead = isRegDeadAtMI(V6Clang::HL, MI, MBB, &RI);

@@ -1,5 +1,7 @@
 ; RUN: llc -march=v6clang < %s | FileCheck %s
 ; RUN: llc -mtriple=i8080-unknown-v6clang -start-after=virtregrewriter -stop-before=prologepilog -v6clang-disable-static-stack-alloc %S/Inputs/spill-gap.mir -o - | FileCheck %S/Inputs/spill-gap.mir
+; RUN: llc -mtriple=i8080-unknown-v6clang -start-after=virtregrewriter -v6clang-disable-shld-lhld-fold -v6clang-disable-spill-forwarding %S/Inputs/patch-word.mir -o - | FileCheck %S/Inputs/patch-word.mir
+; RUN: llc -mtriple=i8080-unknown-v6clang -start-after=virtregrewriter %S/Inputs/patch-word.mir -o - | FileCheck %S/Inputs/patch-word.mir --check-prefix=FORWARD
 ; TODO: enable DISABLED check once V6ClangSpillForwarding is added to the pipeline
 ; R-U-N: llc -march=v6clang -v6clang-disable-spill-forwarding < %s | FileCheck %s --check-prefix=DISABLED
 

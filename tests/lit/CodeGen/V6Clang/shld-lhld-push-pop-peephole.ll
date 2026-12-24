@@ -1,4 +1,14 @@
-; RUN: llc -march=v6clang -O2 -mv6clang-no-spill-patched-reload --enable-deferred-spilling < %s | FileCheck %s
+; RUN: llc -march=v6clang -O2 -mv6clang-no-spill-patched-reload -v6clang-disable-spill-forwarding --enable-deferred-spilling < %s | FileCheck %s
+; RUN: llc -march=v6clang -O2 -mv6clang-no-spill-patched-reload --enable-deferred-spilling < %s | FileCheck %s --check-prefix=FORWARD
+
+; With forwarding enabled the running sum stays in registers and only
+; the first array cursor needs saving around the two loads.
+; FORWARD-LABEL: sumarray:
+; FORWARD: PUSH H
+; FORWARD-NOT: LHLD
+; FORWARD: POP H
+; FORWARD-NOT: LHLD
+; FORWARD: RET
 
 ; Test O43: SHLD/LHLD to PUSH/POP peephole (static stack spill shortening).
 ;

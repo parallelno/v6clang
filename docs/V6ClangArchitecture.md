@@ -156,6 +156,8 @@ rationale.
 | `__mulqi3`        | `u8(u8,u8)`           | i8 multiply, low byte → A |
 | `__v6clang_mulqihi3`  | `u16(u8,u8)`          | widening i8×i8 → HL |
 | `__mulhi3`        | `u16(u16,u16)`        | 16×16→16 unsigned multiply |
+| `__v6clang_mul_u8` | `u16(u16,u8)` | Word times unsigned byte, HL × A → HL |
+| `__v6clang_mul_s8` | `u16(u16,i8)` | Word times signed byte, HL × A → HL |
 | `__udivhi3`       | `u16(u16,u16)`        | unsigned 16-bit division |
 | `__umodhi3`       | `u16(u16,u16)`        | unsigned 16-bit modulo |
 | `__divhi3`        | `i16(i16,i16)`        | signed 16-bit division |
@@ -179,7 +181,11 @@ rationale.
 
 ### Backend Integration
 
-- i8 arithmetic (`MUL`, `SDIV`, `UDIV`, `SREM`, `UREM`) is promoted to i16, so all operations use the i16 libcalls.
+- Byte multiplication uses `__mulqi3` unless folded or strength-reduced. Byte division and remainder use the word routines.
+- Speed-optimized builds synthesize constant word products with `DAD` chains. When a variable multiplier is proven to fit a signed or unsigned byte, the compiler can select the corresponding auto-included helper. Size builds keep the compact general word multiply for large constants and mixed-width products.
+- A word byte swap uses register moves and can be combined with a preceding XOR. For selected 32-bit operations the backend emits fixed-register arithmetic sequences. A byte carries the low-word carry or borrow across possible spills before the high-word operation.
+- Loop optimizations include related byte cursors, exit-only length calculations and guarded byte countdowns. Nonvolatile fixed-size copies of 3–8 bytes can use two walking pointers. Three consecutive copies through a private temporary can become a direct exchange.
+- After allocation, spill forwarding runs before patched reload selection so redundant stores and reloads do not require patch sites. Nested stack saves require private slots and no intervening stack observer.
 - i8 variable shifts are promoted to i16 with appropriate zero/sign extension.
 - i16 variable shifts emit libcalls directly.
 - Constant shifts are unrolled inline (no libcall).

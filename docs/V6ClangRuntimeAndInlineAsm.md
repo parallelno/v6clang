@@ -59,6 +59,8 @@ Every libcall the V6CLANG backend can emit:
 | `__mulqi3`        | `u8(u8,u8)`                            | i8 multiply, low byte → A  |
 | `__v6clang_mulqihi3`  | `u16(u8,u8)`                           | i8×i8 widening → HL        |
 | `__mulhi3`        | `u16(u16,u16)`                         | i16 multiply low 16        |
+| `__v6clang_mul_u8` | `u16(u16,u8)` | Word times unsigned byte, low 16 bits |
+| `__v6clang_mul_s8` | `u16(u16,i8)` | Word times signed byte, low 16 bits |
 | `__udivhi3`       | `u16(u16,u16)`                         | unsigned div               |
 | `__umodhi3`       | `u16(u16,u16)`                         | unsigned mod               |
 | `__divhi3`        | `i16(i16,i16)`                         | signed div (truncated)     |
