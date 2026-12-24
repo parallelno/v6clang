@@ -179,7 +179,11 @@ bool V6ClangConstantSinking::runOnMachineFunction(MachineFunction &MF) {
           // already split the same edge.
           MachineBasicBlock *NewMBB = SplitBlocks.lookup(SuccMBB);
           if (!NewMBB) {
-            // Create a new block between MBB and SuccMBB.
+            // The other arm of a select must skip this edge's constant.
+            auto *Prev = SuccMBB->getPrevNode();
+            if (Prev && Prev != MBB && Prev->getLogicalFallThrough() == SuccMBB)
+              BuildMI(Prev, MI->getDebugLoc(), TII.get(V6Clang::JMP))
+                  .addMBB(SuccMBB);
             NewMBB = MF.CreateMachineBasicBlock();
             MF.insert(SuccMBB->getIterator(), NewMBB);
 

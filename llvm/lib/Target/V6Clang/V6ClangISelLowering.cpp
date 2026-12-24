@@ -838,11 +838,12 @@ SDValue V6ClangTargetLowering::LowerSELECT_CC(SDValue Op,
 
   SDValue CCVal = DAG.getConstant(V6ClangC, DL, MVT::i8);
 
-  // O34: For i16 EQ/NE against zero, use zero-test (MOV A, Hi; ORA Lo)
-  // instead of materializing 0 into a register pair for SUB/SBB.
-  if (LHS.getValueType() == MVT::i16 && isNullConstant(RHS) &&
+  // SBB sets Z from the high byte alone. Test both bytes of the
+  // difference instead; XOR with zero folds away for a plain zero test.
+  if (LHS.getValueType() == MVT::i16 &&
       (CC == ISD::SETEQ || CC == ISD::SETNE)) {
-    SDValue Flags = DAG.getNode(V6ClangISD::CMP_ZERO, DL, MVT::i8, LHS);
+    SDValue Diff = DAG.getNode(ISD::XOR, DL, MVT::i16, LHS, RHS);
+    SDValue Flags = DAG.getNode(V6ClangISD::CMP_ZERO, DL, MVT::i8, Diff);
     SDVTList VTs = DAG.getVTList(Op.getValueType());
     return DAG.getNode(V6ClangISD::SELECT_CC, DL, VTs,
                        {TrueVal, FalseVal, CCVal, Flags});
@@ -1693,7 +1694,7 @@ V6ClangTargetLowering::EmitInstrWithCustomInserter(MachineInstr &MI,
     MachineFunction *MF = BB->getParent();
 
     // O81: if this is an i8 select with both arms being rematerializable
-    // constants and A is dead at the select, route through physreg A using
+    // constants and A is dead at the select, route through the accumulator using
     // a 4-block diamond. This allows the O55 peephole (MVI A,0 → XRA A)
     // to fire on the zero arm, saving 1B / 4cc in HL-destination loops.
     MachineRegisterInfo &MRI = MF->getRegInfo();
@@ -1749,20 +1750,27 @@ V6ClangTargetLowering::EmitInstrWithCustomInserter(MachineInstr &MI,
         BB->addSuccessor(FalseBBNew);
         BB->addSuccessor(TrueBBNew);
 
-        // FalseBB: materialize false arm into A, then jump to SinkBB.
-        BuildMI(FalseBBNew, DL, TII.get(V6Clang::MVIr), V6Clang::A).addImm(FalseImm);
+        // Keep the accumulator values in SSA: an allocatable physical
+        // register cannot be a live-in of the join before allocation.
+        auto emitArm = [&](MachineBasicBlock *Arm, int64_t Imm) {
+          Register Value = MRI.createVirtualRegister(&V6Clang::GR8RegClass);
+          BuildMI(Arm, DL, TII.get(V6Clang::MVIr), V6Clang::A).addImm(Imm);
+          BuildMI(Arm, DL, TII.get(TargetOpcode::COPY), Value)
+              .addReg(V6Clang::A, RegState::Kill);
+          return Value;
+        };
+        Register FalseA = emitArm(FalseBBNew, FalseImm);
         BuildMI(FalseBBNew, DL, TII.get(V6Clang::JMP)).addMBB(SinkBB);
         FalseBBNew->addSuccessor(SinkBB);
 
         // TrueBB: materialize true arm into A; fall through to SinkBB.
-        BuildMI(TrueBBNew, DL, TII.get(V6Clang::MVIr), V6Clang::A).addImm(TrueImm);
+        Register TrueA = emitArm(TrueBBNew, TrueImm);
         TrueBBNew->addSuccessor(SinkBB);
 
-        // SinkBB: COPY physreg A → vreg DstReg (RegisterCoalescer eliminates).
-        SinkBB->addLiveIn(V6Clang::A);
         BuildMI(*SinkBB, SinkBB->begin(), DL,
-                TII.get(TargetOpcode::COPY), DstReg)
-            .addReg(V6Clang::A, RegState::Kill);
+                TII.get(TargetOpcode::PHI), DstReg)
+            .addReg(TrueA).addMBB(TrueBBNew)
+            .addReg(FalseA).addMBB(FalseBBNew);
 
         MI.eraseFromParent();
         return SinkBB;

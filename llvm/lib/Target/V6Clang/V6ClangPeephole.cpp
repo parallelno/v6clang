@@ -17,11 +17,13 @@
 //===----------------------------------------------------------------------===//
 
 #include "V6Clang.h"
+#include "V6ClangMachineFunctionInfo.h"
 #include "MCTargetDesc/V6ClangMCTargetDesc.h"
+#include "llvm/ADT/DenseSet.h"
 #include "llvm/CodeGen/LivePhysRegs.h"
+#include "llvm/CodeGen/MachineFrameInfo.h"
 #include "llvm/CodeGen/MachineFunctionPass.h"
 #include "llvm/CodeGen/MachineInstrBuilder.h"
-#include "llvm/CodeGen/MachineModuleInfo.h"
 #include "llvm/CodeGen/MachineRegisterInfo.h"
 #include "llvm/CodeGen/TargetInstrInfo.h"
 #include "llvm/CodeGen/TargetSubtargetInfo.h"
@@ -76,13 +78,30 @@ static bool isO61PatchedImm(const MachineInstr &MI) {
   return false;
 }
 
-static bool isDebugAllocaHome(const MachineInstr &MI) {
-  if (!MI.getParent()->getParent()->getMMI().hasDebugInfo())
-    return false;
-  for (const MachineOperand &MO : MI.operands())
-    if (MO.isGlobal() && MO.getGlobal()->getName().starts_with("__v6clang_a."))
-      return true;
-  return false;
+// Only direct word accesses are visible to the covering-store analysis.
+// An LXI of the same slot may feed an indirect byte reload or store.
+static DenseSet<int64_t> privateWordSpills(const MachineFunction &MF) {
+  DenseSet<int64_t> Slots;
+  const auto *Info = MF.getInfo<V6ClangMachineFunctionInfo>();
+  if (DisableShldLhldFold || !Info->hasStaticStack())
+    return Slots;
+  for (auto [FI, Offset] : Info->getStaticSlotMap())
+    if (Info->getStaticSize(FI) == 2 &&
+        MF.getFrameInfo().isSpillSlotObjectIndex(FI))
+      Slots.insert(Offset);
+  for (const MachineBasicBlock &MBB : MF)
+    for (const MachineInstr &MI : MBB) {
+      if ((MI.getOpcode() == V6Clang::SHLD || MI.getOpcode() == V6Clang::LHLD) &&
+          MI.memoperands_empty() && !MI.isBundled() && !isO61PatchedImm(MI) &&
+          !MI.getPostInstrSymbol())
+        continue;
+      for (const MachineOperand &MO : MI.operands())
+        if (MO.isGlobal() && MO.getGlobal() == Info->getStaticStackGV()) {
+          Slots.erase(MO.getOffset());
+          Slots.erase(MO.getOffset() - 1);
+        }
+    }
+  return Slots;
 }
 
 namespace {
@@ -106,7 +125,8 @@ private:
   bool cancelAdjacentXchg(MachineBasicBlock &MBB);
   bool foldXchgDad(MachineBasicBlock &MBB);
   bool foldXchgSwapRedundancy(MachineBasicBlock &MBB);
-  bool foldShldLhldToPushPop(MachineBasicBlock &MBB);
+  bool foldShldLhldToPushPop(MachineBasicBlock &MBB,
+                             const DenseSet<int64_t> &Slots);
   bool foldMovAluM(MachineBasicBlock &MBB);
   bool foldIncDecMviM(MachineBasicBlock &MBB);
   bool foldMviZeroToXraA(MachineBasicBlock &MBB);
@@ -823,9 +843,11 @@ static bool isUncoveredLhldReachable(
 /// SP delta tracking: PUSH decrements by 2, POP increments by 2.
 /// CALL/Ccc/RST are net-zero (callee restores SP via RET).
 /// Any other SP modifier (SPHL, LXI SP, INX SP, DCX SP) causes abort.
-bool V6ClangPeephole::foldShldLhldToPushPop(MachineBasicBlock &MBB) {
-  if (DisableShldLhldFold)
+bool V6ClangPeephole::foldShldLhldToPushPop(MachineBasicBlock &MBB,
+                                           const DenseSet<int64_t> &Slots) {
+  if (Slots.empty())
     return false;
+  const auto *Info = MBB.getParent()->getInfo<V6ClangMachineFunctionInfo>();
   bool Changed = false;
   const TargetRegisterInfo *TRI =
       MBB.getParent()->getSubtarget().getRegisterInfo();
@@ -834,10 +856,10 @@ bool V6ClangPeephole::foldShldLhldToPushPop(MachineBasicBlock &MBB) {
   for (auto I = MBB.begin(), E = MBB.end(); I != E; ++I) {
     if (I->getOpcode() != V6Clang::SHLD)
       continue;
-    if (isDebugAllocaHome(*I))
-      continue;
-
     const MachineOperand &ShldAddr = I->getOperand(1);
+    if (!ShldAddr.isGlobal() || ShldAddr.getGlobal() != Info->getStaticStackGV() ||
+        !Slots.contains(ShldAddr.getOffset()))
+      continue;
     int SPDelta = 0;
     bool Abort = false;
     MachineBasicBlock::iterator MatchIt;
@@ -850,10 +872,6 @@ bool V6ClangPeephole::foldShldLhldToPushPop(MachineBasicBlock &MBB) {
       // Check for matching LHLD.
       if (J->getOpcode() == V6Clang::LHLD &&
           isSameAddress(ShldAddr, J->getOperand(1))) {
-        if (isDebugAllocaHome(*J)) {
-          Abort = true;
-          break;
-        }
         if (SPDelta == 0) {
           MatchIt = J;
           Found = true;
@@ -1956,10 +1974,11 @@ bool V6ClangPeephole::runOnMachineFunction(MachineFunction &MF) {
   }
 
   bool Changed = false;
+  const auto Slots = privateWordSpills(MF);
   for (MachineBasicBlock &MBB : MF) {
     Changed |= foldXchgSwapRedundancy(MBB); // reduce before cancelAdjacentXchg
     Changed |= cancelAdjacentXchg(MBB);
-    Changed |= foldShldLhldToPushPop(MBB);
+    Changed |= foldShldLhldToPushPop(MBB, Slots);
     Changed |= eliminateDeadPopPush(MBB);   // O83: must follow O43
     Changed |= foldInxDcxSpillRoundTrip(MBB); // O84: must follow O83
     Changed |= foldPairCopyRoundTrip(MBB);   // O86

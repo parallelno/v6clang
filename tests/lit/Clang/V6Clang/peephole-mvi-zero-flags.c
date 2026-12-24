@@ -33,10 +33,10 @@ void main(void) {
 }
 
 // Regression: the select for `(correct != proposed) ? 1 : 0` can spill the
-// false value between CMP16 and the inverted JZ. `MVI A,0 -> XRA A` must not
+// false value between CMP16_ZERO and the inverted JZ. `MVI A,0 -> XRA A` must not
 // fire there, because XRA A overwrites Z and makes the JZ unconditional.
 // CHECK-LABEL: main:
-// CHECK:       ;--- V6CLANG_CMP16 ---
-// CHECK:       SBB{{[ 	]+}}D
+// CHECK:       ;--- V6CLANG_CMP16_ZERO ---
+// CHECK:       ORA{{[ 	]+}}L
 // CHECK-NOT:   XRA{{[ 	]+}}A
 // CHECK:       JZ

@@ -186,6 +186,8 @@ rationale.
 - A word byte swap uses register moves and can be combined with a preceding XOR. For selected 32-bit operations the backend emits fixed-register arithmetic sequences. A byte carries the low-word carry or borrow across possible spills before the high-word operation.
 - Loop optimizations include related byte cursors, exit-only length calculations and guarded byte countdowns. Nonvolatile fixed-size copies of 3–8 bytes can use two walking pointers. Three consecutive copies through a private temporary can become a direct exchange.
 - After allocation, spill forwarding runs before patched reload selection so redundant stores and reloads do not require patch sites. Nested stack saves require private slots and no intervening stack observer.
+- Direct word stores and loads can become `PUSH`/`POP` pairs only for compiler-owned, two-byte static spill slots with no indirect accesses. Global variables and absolute addresses are not spill slots. Word access expansion preserves volatile memory operands.
+- Equality-based selects test both bytes of the XOR difference. The zero flag after a high-byte subtract with borrow describes only that byte, not the whole word.
 - i8 variable shifts are promoted to i16 with appropriate zero/sign extension.
 - i16 variable shifts emit libcalls directly.
 - Constant shifts are unrolled inline (no libcall).

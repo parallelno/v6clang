@@ -2573,6 +2573,7 @@ bool V6ClangInstrInfo::expandPostRAPseudo(MachineInstr &MI) const {
 
     auto emitLHLD = [&](MachineBasicBlock::iterator InsertPt) {
       auto MIB = BuildMI(MBB, InsertPt, DL, get(V6Clang::LHLD), V6Clang::HL);
+      MIB.cloneMemRefs(MI);
       if (AddrOp.isGlobal())
         MIB.addGlobalAddress(AddrOp.getGlobal(), AddrOp.getOffset());
       else
@@ -2619,6 +2620,8 @@ bool V6ClangInstrInfo::expandPostRAPseudo(MachineInstr &MI) const {
         // Preserves HL — strictly cheaper than PUSH/POP wrap (−16cc, +1B).
         auto emitLDA = [&](int64_t Bias) {
           auto MIB = BuildMI(MBB, MI, DL, get(V6Clang::LDA), V6Clang::A);
+          for (auto *MMO : MI.memoperands())
+            MIB.addMemOperand(MI.getMF()->getMachineMemOperand(MMO, Bias, 1));
           if (AddrOp.isGlobal())
             MIB.addGlobalAddress(AddrOp.getGlobal(),
                                  AddrOp.getOffset() + Bias);
@@ -2659,6 +2662,7 @@ bool V6ClangInstrInfo::expandPostRAPseudo(MachineInstr &MI) const {
 
     auto emitSHLD = [&]() {
       auto MIB = BuildMI(MBB, MI, DL, get(V6Clang::SHLD)).addReg(V6Clang::HL);
+      MIB.cloneMemRefs(MI);
       if (AddrOp.isGlobal())
         MIB.addGlobalAddress(AddrOp.getGlobal(), AddrOp.getOffset());
       else
@@ -2697,6 +2701,8 @@ bool V6ClangInstrInfo::expandPostRAPseudo(MachineInstr &MI) const {
         // Preserves HL — strictly cheaper than PUSH/POP wrap (−16cc, +1B).
         auto emitSTA = [&](int64_t Bias) {
           auto MIB = BuildMI(MBB, MI, DL, get(V6Clang::STA)).addReg(V6Clang::A);
+          for (auto *MMO : MI.memoperands())
+            MIB.addMemOperand(MI.getMF()->getMachineMemOperand(MMO, Bias, 1));
           if (AddrOp.isGlobal())
             MIB.addGlobalAddress(AddrOp.getGlobal(),
                                  AddrOp.getOffset() + Bias);
