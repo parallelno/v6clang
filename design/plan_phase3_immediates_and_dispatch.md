@@ -24,12 +24,12 @@ flowchart LR
 | --- | --- | --- |
 | 3A (#12) | Reuse an existing word patch for a byte operand | Implemented for zero-high unsigned bounds. |
 | 3B (#15) | Dense byte switches | Implemented compare reuse and unreachable default elimination. |
-| 3C (#14) | Alternating row direction | Require an independent, order-insensitive nest with a measurable row reset cost. |
-| Follow-up | Spill placement | Treat changing loop state separately from invariants. |
+| 3C (#14) | Alternating row direction | Deferred: no proven net saving in the measured nests. |
+| Follow-up | Spill placement | Keep an addend in DE instead of saving HL on the stack. |
 
 Keep stack-pointer streaming deferred. Do not add comparison kernels or
 change their C algorithms. The [current report](../tests/benchmarks/results.md)
-has a 0.851x geometric mean against x80cc `-O3` over 20 timed kernels.
+has a 0.849x geometric mean against x80cc `-O3` over 20 timed kernels.
 
 ## Assembly survey
 
@@ -196,11 +196,39 @@ order changes and a reset cost exceeding direction control and extra spills.
 sorting and prefix flips depend on prior writes. Do not reverse these loops
 wholesale. Defer implementation until a legal, profitable nest is identified.
 
-`k_pressure` changes all eight state words. Its 361-byte, 42,056-cycle
-baseline (`0x20C7`) is a spill-placement problem, not evidence for #12.
-Track per-iteration `SHLD`, `LHLD`, patched `LXI` and `XCHG` against the
-[2D measurements](plan_phase2_address_and_flags.md). Require a net cycle
-win, not merely fewer spill instructions.
+The [JPEG inverse transform](../tests/benchmarks/src/jpeg_unpack.c#L72) is
+distinct from the ordered screen writes. Each 8-by-8 pass already advances
+the basis and transposed output cursors inside the inner loop. The next row
+needs a different input vector even if the direction changes. Reversing
+alternate rows could avoid reloading the basis address, but needs opposite
+strides and endpoint handling. It does not remove the cursor saves across
+`dot8`. LZ4 match copies can overlap, and the sieve changes its stride and
+starting multiple on each outer iteration. None provides a demonstrated win.
+
+### Preserving an addend
+
+`k_pressure` changes all eight state words. The [exchange pass](../llvm/lib/Target/V6Clang/V6ClangXchgOpt.cpp)
+handles one temporary save separately from loop-invariant patching. With
+`HL=x` and `DE=y` at entry, both sequences leave `BC=x+y` and `DE=y`:
+
+| Before | After |
+| --- | --- |
+| `XCHG; PUSH H; DAD D` | `DAD D` |
+| `MOV B,H; MOV C,L; SHLD patch+1` | `MOV B,H; MOV C,L; SHLD patch+1` |
+| `POP H; XCHG; LHLD next` | `LHLD next` |
+
+Commuting the addition preserves carry. The original restores `HL=x` before
+the load, whereas the shorter sequence leaves `HL=x+y`. An immediate full
+overwrite is therefore required. The optional store must target an O61
+patch. The [MIR regression](../tests/lit/CodeGen/V6Clang/saved-word-add.ll)
+checks the overwrite and rejects an intervening low-byte read.
+
+Compared with [2D](plan_phase2_address_and_flags.md), each of 32 iterations
+saves two exchanges and one push/pop pair: `32 * (4 + 16 + 12 + 4) = 1,152`
+cycles. The runner confirmed 361 to 357 bytes and 42,056 to 40,904 cycles
+(`0x20C7`), with all other workloads unchanged. The 256-input aggregate
+remained `0xBA82` at `-O2` and `-Os`;
+the inlined `-O2` driver exercised the fold.
 
 ## Validation
 

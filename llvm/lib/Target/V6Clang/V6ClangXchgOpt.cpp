@@ -15,6 +15,7 @@
 
 #include "V6Clang.h"
 #include "MCTargetDesc/V6ClangMCTargetDesc.h"
+#include "V6ClangInstrInfo.h"
 #include "llvm/CodeGen/LivePhysRegs.h"
 #include "llvm/CodeGen/MachineFunctionPass.h"
 #include "llvm/CodeGen/MachineInstrBuilder.h"
@@ -52,6 +53,8 @@ private:
 } // end anonymous namespace
 
 char V6ClangXchgOpt::ID = 0;
+static RegisterPass<V6ClangXchgOpt> XchgPass(
+  DEBUG_TYPE, "V6CLANG XCHG Optimization", false, false);
 
 /// Check if MI is MOV rd, rs where rd and rs are the specified registers.
 static bool isMovReg(const MachineInstr &MI, unsigned Dst, unsigned Src) {
@@ -224,6 +227,53 @@ bool V6ClangXchgOpt::tryXchg(MachineBasicBlock &MBB,
   return false;
 }
 
+static bool foldSavedAdd(MachineBasicBlock &Block,
+                         MachineBasicBlock::iterator First) {
+  using namespace V6Clang;
+  auto Next = First;
+  auto Take = [&](unsigned Opcode) -> MachineInstr * {
+    if (Next == Block.end() || Next->getOpcode() != Opcode || Next->isBundled() ||
+        Next->getFlags() || Next->getPreInstrSymbol() || Next->getPostInstrSymbol())
+      return nullptr;
+    return &*Next++;
+  };
+  if (!Take(XCHG) || llvm::any_of(First->operands(), [](const MachineOperand &Op) {
+        return Op.isReg() && Op.isUse() && Op.isUndef();
+      }))
+    return false;
+  auto *Save = Take(PUSH);
+  if (!Save || Save->getOperand(0).getReg() != HL || !Save->memoperands_empty())
+    return false;
+  auto *Add = Take(DAD);
+  auto *High = Take(MOVrr);
+  auto *Low = Take(MOVrr);
+  if (!Add || Add->getOperand(0).getReg() != DE || Add->getOperand(0).isUndef() ||
+      !High || !Low ||
+      !isMovReg(*High, B, H) || !isMovReg(*Low, C, L))
+    return false;
+  if (auto *CopyLow = Take(MOVrr)) {
+    auto *CopyHigh = Take(MOVrr);
+    if (!isMovReg(*CopyLow, L, C) || !CopyHigh || !isMovReg(*CopyHigh, H, B))
+      return false;
+  }
+  if (auto *Store = Take(SHLD)) {
+    const auto &Address = Store->getOperand(1);
+    if (!Address.isMCSymbol() ||
+      Address.getTargetFlags() != V6ClangII::MO_PATCH_IMM)
+      return false;
+  }
+  auto *Restore = Take(POP);
+  auto *Swap = Take(XCHG);
+  if (!Restore || Restore->getOperand(0).getReg() != HL ||
+      !Restore->memoperands_empty() || !Swap || !Take(LHLD))
+    return false;
+  Swap->eraseFromParent();
+  Restore->eraseFromParent();
+  Save->eraseFromParent();
+  First->eraseFromParent();
+  return true;
+}
+
 bool V6ClangXchgOpt::runOnMachineFunction(MachineFunction &MF) {
   if (DisableXchgOpt)
     return false;
@@ -252,6 +302,11 @@ bool V6ClangXchgOpt::runOnMachineFunction(MachineFunction &MF) {
         continue;
       }
       auto J = std::next(I);
+      if (J != E && J->getOpcode() == V6Clang::PUSH && foldSavedAdd(MBB, I)) {
+        I = MBB.begin();
+        FoldedStep = Changed = true;
+        continue;
+      }
       if (J != E && (J->getOpcode() == V6Clang::INX || J->getOpcode() == V6Clang::DCX)) {
         auto Last = J;
         auto Plain = [](const MachineInstr &MI) {
