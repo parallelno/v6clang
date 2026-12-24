@@ -10,6 +10,7 @@
 #include "V6Clang.h"
 #include "V6ClangRegisterInfo.h"
 #include "MCTargetDesc/V6ClangMCTargetDesc.h"
+#include "llvm/ADT/SmallSet.h"
 #include "llvm/CodeGen/MachineFunctionPass.h"
 #include "llvm/CodeGen/MachineInstrBuilder.h"
 #include "llvm/CodeGen/MachineRegisterInfo.h"
@@ -221,6 +222,166 @@ static bool foldDistanceBranch(MachineBasicBlock &MBB, MachineInstr &Br,
   return true;
 }
 
+static bool hasLiveThroughValue(const MachineInstr &LastUpdate) {
+  const auto &MBB = *LastUpdate.getParent();
+  if (!MBB.succ_empty())
+    return true;
+  SmallSet<Register, 8> Defined;
+  for (auto Pos = std::next(LastUpdate.getIterator()); Pos != MBB.instr_end(); ++Pos) {
+    if (Pos->isDebugInstr())
+      continue;
+    for (const auto &Op : Pos->operands()) {
+      if (!Op.isReg() || !Op.getReg().isVirtual())
+        continue;
+      if (Op.isDef())
+        Defined.insert(Op.getReg());
+      else if (Op.readsReg() && !Defined.contains(Op.getReg()))
+        return true;
+    }
+  }
+  return false;
+}
+
+static bool scheduleWordSource(MachineInstr &Update, MachineRegisterInfo &MRI,
+                               const TargetInstrInfo &TII) {
+  auto &MBB = *Update.getParent();
+  auto Pos = std::next(Update.getIterator());
+  auto Take = [&](unsigned Opcode) -> MachineInstr * {
+    if (Pos == MBB.instr_end() || Pos->getOpcode() != Opcode)
+      return nullptr;
+    return &*Pos++;
+  };
+  auto *Distance = Take(V6Clang::LXI);
+  auto *Address = Take(V6Clang::V6CLANG_DAD);
+  auto *Load = Take(V6Clang::V6CLANG_LOAD16_P);
+  auto *Step = Take(V6Clang::V6CLANG_INX16);
+  auto *Pointer = Take(TargetOpcode::COPY);
+  auto *Operand = Take(TargetOpcode::COPY);
+  auto *Second = Take(V6Clang::V6CLANG_UPDATE16_P);
+  if (!Distance || !Address || !Load || !Step || !Pointer || !Operand || !Second ||
+      !Distance->getOperand(1).isImm() || Distance->getOperand(1).getTargetFlags() ||
+      !Load->hasOneMemOperand() || !Update.getOperand(1).getReg().isVirtual() ||
+      !Load->memoperands().front()->isUnordered() || Load->memoperands().front()->isAtomic() ||
+      !Address->registerDefIsDead(V6Clang::FLAGS) || !Update.registerDefIsDead(V6Clang::FLAGS) ||
+      !Update.registerDefIsDead(V6Clang::A) || Step->getOperand(2).getImm() != 2)
+    return false;
+  auto Follows = [&](MachineInstr *Producer, MachineInstr *Consumer, unsigned Index) {
+    Register Reg = Producer->getOperand(0).getReg();
+    return Reg.isVirtual() && MRI.hasOneNonDBGUse(Reg) &&
+           !Consumer->getOperand(Index).getSubReg() && Consumer->getOperand(Index).getReg() == Reg;
+  };
+  if (!Follows(Distance, Address, 2) || !Follows(Address, Load, 1) ||
+      !Follows(Load, Operand, 1) || !Follows(Step, Pointer, 1) ||
+      !Follows(Pointer, Second, 0) || !Follows(Operand, Second, 1))
+    return false;
+  Register Addr = Update.getOperand(0).getReg();
+  Register Base = Address->getOperand(1).getReg();
+  if (!Addr.isVirtual() || !Base.isVirtual() || !MRI.hasOneNonDBGUse(Addr) ||
+      Step->getOperand(1).getReg() != Base || !MRI.hasOneNonDBGUse(Update.getOperand(1).getReg()))
+    return false;
+  auto *Copy = MRI.getVRegDef(Addr);
+  if (!Copy || !Copy->isCopy() || Copy->getOperand(1).getReg() != Base ||
+      Copy->getOperand(1).getSubReg() || Address->getOperand(1).getSubReg() ||
+      Step->getOperand(1).getSubReg())
+    return false;
+  uint16_t Offset = Distance->getOperand(1).getImm();
+  if (Offset < 6 || Offset == UINT16_MAX)
+    return false;
+  MachineInstr *FirstAddress = nullptr;
+  for (auto &Use : MRI.use_nodbg_instructions(Base)) {
+    if (&Use == Copy || &Use == Step || &Use == Address)
+      continue;
+    if (FirstAddress || Use.getParent() != &MBB || Use.getOpcode() != V6Clang::V6CLANG_DAD ||
+        Use.getOperand(1).getReg() != Base || Use.getOperand(1).getSubReg())
+      return false;
+    FirstAddress = &Use;
+  }
+  if (!FirstAddress || !FirstAddress->getOperand(2).getReg().isVirtual())
+    return false;
+  auto *FirstOffset = MRI.getVRegDef(FirstAddress->getOperand(2).getReg());
+  if (!FirstOffset || FirstOffset->getOpcode() != V6Clang::LXI ||
+      !FirstOffset->getOperand(1).isImm() || FirstOffset->getOperand(1).getTargetFlags() ||
+      FirstOffset->getOperand(1).getImm() != Offset - 2)
+    return false;
+  auto FirstLoad = std::next(FirstAddress->getIterator());
+  auto *FirstValue = MRI.getVRegDef(Update.getOperand(1).getReg());
+  if (FirstLoad == MBB.instr_end() || FirstLoad->getOpcode() != V6Clang::V6CLANG_LOAD16_P ||
+      !FirstValue || !FirstValue->isCopy() || !Follows(FirstAddress, &*FirstLoad, 1) ||
+      !Follows(&*FirstLoad, FirstValue, 1) || hasLiveThroughValue(*Second))
+    return false;
+  Register Source = FirstAddress->getOperand(0).getReg();
+  MRI.clearKillFlags(Source);
+  BuildMI(MBB, Update, Address->getDebugLoc(), TII.get(V6Clang::V6CLANG_INX16),
+          Address->getOperand(0).getReg()).addReg(Source).addImm(2);
+  MBB.splice(Update.getIterator(), &MBB, Load->getIterator());
+  MRI.markUsesInDebugValueAsUndef(Distance->getOperand(0).getReg());
+  Address->eraseFromParent();
+  Distance->eraseFromParent();
+  return true;
+}
+
+static bool advanceWordUpdates(MachineBasicBlock &MBB, const TargetInstrInfo &TII) {
+  auto &MRI = MBB.getParent()->getRegInfo();
+  if (!MRI.isSSA())
+    return false;
+  auto Def = [&](Register Reg) -> MachineInstr * {
+    return Reg.isVirtual() ? MRI.getVRegDef(Reg) : nullptr;
+  };
+  auto Displacement = [&](const MachineInstr &MI) -> int64_t {
+    if (MI.getOpcode() == V6Clang::V6CLANG_INX16)
+      return MI.getOperand(2).getImm();
+    if (MI.getOpcode() == V6Clang::V6CLANG_DAD && MI.registerDefIsDead(V6Clang::FLAGS)) {
+      auto *Imm = Def(MI.getOperand(2).getReg());
+        if (Imm && Imm->getOpcode() == V6Clang::LXI && Imm->getOperand(1).isImm() &&
+          !Imm->getOperand(1).getTargetFlags())
+        return Imm->getOperand(1).getImm();
+    }
+    return -1;
+  };
+  bool Changed = false;
+  for (auto It = MBB.instr_begin(); It != MBB.instr_end();) {
+    MachineInstr &Update = *It++;
+    if (Update.getOpcode() != V6Clang::V6CLANG_UPDATE16_P)
+      continue;
+    Changed |= scheduleWordSource(Update, MRI, TII);
+    It = std::next(Update.getIterator());
+    auto Next = It;
+    if (Next != MBB.instr_end() && Next->getOpcode() == V6Clang::LXI)
+      ++Next;
+    if (Next == MBB.instr_end() || Displacement(*Next) < 2 || Next->getOperand(1).getSubReg())
+      continue;
+    Register Addr = Update.getOperand(0).getReg();
+    if (!Addr.isVirtual() || !MRI.hasOneNonDBGUse(Addr))
+      continue;
+    Register Base = Addr;
+    auto *Copy = Def(Base);
+    if (Copy && Copy->isCopy() && !Copy->getOperand(1).getSubReg())
+      Base = Copy->getOperand(1).getReg();
+    if (!Base.isVirtual())
+      continue;
+    int64_t Offset = 0;
+    if (Base != Next->getOperand(1).getReg()) {
+      auto *Start = Def(Base);
+      if (!Start || (Offset = Displacement(*Start)) < 0 || Start->getOperand(1).getSubReg() ||
+          Start->getOperand(1).getReg() != Next->getOperand(1).getReg())
+        continue;
+    }
+    if (Offset + 2 != Displacement(*Next))
+      continue;
+    Register Result = Next->getOperand(0).getReg();
+    if (!Result.isVirtual() || !MRI.constrainRegClass(Result, &V6Clang::GR16PtrRegClass))
+      continue;
+    BuildMI(MBB, Update, Update.getDebugLoc(), TII.get(V6Clang::V6CLANG_UPDATE16_NEXT), Result)
+        .add(Update.getOperand(0)).add(Update.getOperand(1)).add(Update.getOperand(2))
+        .cloneMemRefs(Update);
+    It = std::next(Next);
+    Next->eraseFromParent();
+    Update.eraseFromParent();
+    Changed = true;
+  }
+  return Changed;
+}
+
 bool V6ClangAccumulatorPlanning::runOnMachineFunction(MachineFunction &MF) {
   if (DisableAccPlanning)
     return false;
@@ -229,6 +390,7 @@ bool V6ClangAccumulatorPlanning::runOnMachineFunction(MachineFunction &MF) {
   const auto &TII = *MF.getSubtarget().getInstrInfo();
   for (MachineBasicBlock &MBB : MF) {
     Changed |= streamRecordStores(MBB, TII);
+    Changed |= advanceWordUpdates(MBB, TII);
     // A sentinel byte dies in the zero test. Keeping it in A avoids
     // saving a live-through accumulator on each trip around the scan.
     auto &MRI = MF.getRegInfo();

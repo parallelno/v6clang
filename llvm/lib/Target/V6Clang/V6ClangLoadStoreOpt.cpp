@@ -259,6 +259,16 @@ static bool foldDynamicCursor(MachineBasicBlock &MBB) {
       }
     }
     if (It != MBB.end() && !cursorBarrier(*It)) {
+      if (((MI.getOpcode() == V6Clang::DCX && It->getOpcode() == V6Clang::INX) ||
+           (MI.getOpcode() == V6Clang::INX && It->getOpcode() == V6Clang::DCX)) &&
+          MI.getOperand(0).getReg() != V6Clang::SP &&
+          MI.getOperand(0).getReg() == It->getOperand(0).getReg() &&
+          !MI.getFlags() && !It->getFlags()) {
+        Current->eraseFromParent();
+        (It++)->eraseFromParent();
+        Changed = true;
+        continue;
+      }
       Register Source;
       int Target = 0;
       bool Add = MI.getOpcode() == V6Clang::LXI &&

@@ -15,6 +15,7 @@
 
 #include "V6Clang.h"
 #include "MCTargetDesc/V6ClangMCTargetDesc.h"
+#include "llvm/CodeGen/LivePhysRegs.h"
 #include "llvm/CodeGen/MachineFunctionPass.h"
 #include "llvm/CodeGen/MachineInstrBuilder.h"
 #include "llvm/CodeGen/MachineRegisterInfo.h"
@@ -242,6 +243,7 @@ bool V6ClangXchgOpt::runOnMachineFunction(MachineFunction &MF) {
       }
     }
 
+    bool FoldedStep = false;
     // Cancel adjacent XCHG pairs that tryXchg may have created by placing
     // a new XCHG next to an existing one.  XCHG; XCHG = no-op (O44).
     for (auto I = MBB.begin(), E = MBB.end(); I != E; ) {
@@ -250,6 +252,25 @@ bool V6ClangXchgOpt::runOnMachineFunction(MachineFunction &MF) {
         continue;
       }
       auto J = std::next(I);
+      if (J != E && (J->getOpcode() == V6Clang::INX || J->getOpcode() == V6Clang::DCX)) {
+        auto Last = std::next(J);
+        auto Plain = [](const MachineInstr &MI) {
+          return !MI.isBundled() && !MI.getFlags() && !MI.getPreInstrSymbol() &&
+                 !MI.getPostInstrSymbol();
+        };
+        Register Pair = J->getOperand(0).getReg();
+        if (Last != E && Last->getOpcode() == V6Clang::XCHG &&
+            (Pair == V6Clang::DE || Pair == V6Clang::HL) &&
+            Plain(*I) && Plain(*J) && Plain(*Last)) {
+          Register Other = Pair == V6Clang::DE ? V6Clang::HL : V6Clang::DE;
+          J->getOperand(0).setReg(Other);
+          J->getOperand(1).setReg(Other);
+          MBB.erase(Last);
+          I = MBB.erase(I);
+          FoldedStep = Changed = true;
+          continue;
+        }
+      }
       while (J != E && J->isDebugInstr())
         ++J;
       if (J != E && J->getOpcode() == V6Clang::XCHG) {
@@ -260,6 +281,8 @@ bool V6ClangXchgOpt::runOnMachineFunction(MachineFunction &MF) {
       }
       ++I;
     }
+    if (FoldedStep)
+      recomputeLivenessFlags(MBB);
   }
 
   return Changed;

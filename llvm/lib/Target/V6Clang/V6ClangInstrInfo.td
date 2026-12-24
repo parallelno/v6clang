@@ -1054,6 +1054,16 @@ def V6CLANG_STORE16_FI : V6ClangPseudo<(outs), (ins GR16Idx:$val, i16imm:$fi),
     "# STORE16FI $val, $fi", []>;
 }
 
+let mayLoad = 1, mayStore = 1, Defs = [A, FLAGS] in
+def V6CLANG_UPDATE16_P : V6ClangPseudo<(outs),
+    (ins GR16Ptr:$addr, GR16Idx:$value, i8imm:$subtract),
+    "# UPDATE16P ($addr), $value, $subtract", []>;
+
+let mayLoad = 1, mayStore = 1, Defs = [A, FLAGS], Constraints = "$next = $addr" in
+def V6CLANG_UPDATE16_NEXT : V6ClangPseudo<(outs GR16Ptr:$next),
+    (ins GR16Ptr:$addr, GR16Idx:$value, i8imm:$subtract),
+    "# UPDATE16_NEXT ($addr), $value, $subtract", []>;
+
 // 16-bit store to pointer (register pair).
 // O72 — No Defs. The post-RA expander emits truthful per-shape
 // preservation (dead-GR8 spare, DCX rp recovery, XCHG for addr=DE,

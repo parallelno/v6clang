@@ -2394,6 +2394,33 @@ bool V6ClangInstrInfo::expandPostRAPseudo(MachineInstr &MI) const {
     return true;
   }
 
+  case V6Clang::V6CLANG_UPDATE16_NEXT:
+  case V6Clang::V6CLANG_UPDATE16_P: {
+    bool Advance = MI.getOpcode() == V6Clang::V6CLANG_UPDATE16_NEXT;
+    Register Value = MI.getOperand(Advance + 1).getReg();
+    bool Sub = MI.getOperand(Advance + 2).getImm();
+    for (bool High : {false, true}) {
+      Register Byte = RI.getSubReg(Value, High ? V6Clang::sub_hi : V6Clang::sub_lo);
+      if (High)
+        BuildMI(MBB, MI, DL, get(V6Clang::INX), V6Clang::HL).addReg(V6Clang::HL);
+      if (Sub) {
+        BuildMI(MBB, MI, DL, get(V6Clang::MOVrM), V6Clang::A);
+        BuildMI(MBB, MI, DL, get(High ? V6Clang::SBBr : V6Clang::SUBr), V6Clang::A)
+            .addReg(V6Clang::A).addReg(Byte);
+      } else {
+        BuildMI(MBB, MI, DL, get(V6Clang::MOVrr), V6Clang::A).addReg(Byte);
+        BuildMI(MBB, MI, DL, get(High ? V6Clang::ADCM : V6Clang::ADDM), V6Clang::A)
+            .addReg(V6Clang::A);
+      }
+      BuildMI(MBB, MI, DL, get(V6Clang::MOVMr)).addReg(V6Clang::A);
+    }
+    if (Advance || !MI.getOperand(0).isKill())
+      BuildMI(MBB, MI, DL, get(Advance ? V6Clang::INX : V6Clang::DCX), V6Clang::HL)
+          .addReg(V6Clang::HL);
+    MI.eraseFromParent();
+    return true;
+  }
+
   case V6Clang::V6CLANG_STORE16_P: {
     // O72 — Honest per-shape preservation, mirroring O71's LOAD16_P
     // redesign. The pseudo declares (ins GR16:$val, GR16:$addr) with no

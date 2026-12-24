@@ -89,6 +89,45 @@ void V6ClangDAGToDAGISel::Select(SDNode *N) {
     MVT VT = ST->getMemoryVT().getSimpleVT();
     if (VT != MVT::i8 && VT != MVT::i16)
       break;
+    SDValue Value = ST->getValue();
+    SDValue Addr = ST->getBasePtr();
+    bool Sub = Value.getOpcode() == ISD::SUB;
+    if (VT == MVT::i16 && ST->isSimple() && ST->isUnindexed() &&
+        !isa<FrameIndexSDNode, ConstantSDNode, GlobalAddressSDNode>(Addr) &&
+        Value.hasOneUse() && (Sub || Value.getOpcode() == ISD::ADD ||
+                              Value.getOpcode() == V6ClangISD::DAD)) {
+      for (unsigned Index = 0; Index < (Sub ? 1u : 2u); ++Index) {
+        SDValue Loaded = Value.getOperand(Index);
+        SDValue Other = Value.getOperand(1 - Index);
+        auto *Load = dyn_cast<LoadSDNode>(Loaded);
+        if (!Load || !Load->isSimple() || !Load->isUnindexed() ||
+            Load->getExtensionType() != ISD::NON_EXTLOAD ||
+            Load->getBasePtr() != Addr || !Loaded.hasOneUse() ||
+            !SDValue(Load, 1).hasOneUse() ||
+            isa<ConstantSDNode>(Other))
+          continue;
+        SDValue Chain = ST->getChain();
+        if (Chain == SDValue(Load, 1)) {
+          Chain = Load->getChain();
+        } else {
+          if (Chain.getOpcode() != ISD::TokenFactor || !Chain.hasOneUse())
+            continue;
+          SmallVector<SDValue, 4> Chains(Chain->op_begin(), Chain->op_end());
+          auto Input = llvm::find(Chains, SDValue(Load, 1));
+          if (Input == Chains.end())
+            continue;
+          *Input = Load->getChain();
+          Chain = CurDAG->getNode(ISD::TokenFactor, DL, MVT::Other, Chains);
+        }
+        SDValue Ops[] = {Addr, Other, CurDAG->getTargetConstant(Sub, DL, MVT::i8),
+                         Chain};
+        auto *Update = CurDAG->getMachineNode(V6Clang::V6CLANG_UPDATE16_P, DL,
+                                               MVT::Other, Ops);
+        CurDAG->setNodeMemRefs(Update, {Load->getMemOperand(), ST->getMemOperand()});
+        ReplaceNode(N, Update);
+        return;
+      }
+    }
     auto *FI = dyn_cast<FrameIndexSDNode>(ST->getBasePtr());
     if (!FI)
       break;

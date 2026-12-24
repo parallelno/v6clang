@@ -14,9 +14,9 @@ Keep the original roadmap IDs for cross-reference.
 | 7 | Track dynamic HL cursors | 2A: local BC/DE-relative tracking implemented. |
 | 13 | Reuse multiple flags from one instruction (moved from Phase 3) | Byte-state narrowing implemented; flag sharing pending in 2C. |
 | 5 follow-up | Reduce dynamic copy register pressure | Countdown conversion implemented for fill and checksum loops. The copy loop already ran without spills. |
-| 8 | Perform multi-byte arithmetic directly against memory | 2B: preserve carry between bytes. |
-| 9 | Schedule independent structure field accesses | 2B: respect aliasing, volatile and atomic ordering. |
-| 10 | Account for register pressure when choosing traversal order | 2B: measure spills and reloads alongside cycles. |
+| 8 | Perform multi-byte arithmetic directly against memory | 2B: in-place i16 add and subtract implemented. |
+| 9 | Schedule independent structure field accesses | 2B: contiguous pairs of independent word updates implemented. |
+| 10 | Account for register pressure when choosing traversal order | 2B: local preload guard implemented. General traversal planning remains open. |
 
 Phase 3 retains #12 (loop-invariant immediate patching), #14 (serpentine
 traversal) and #15 (switch lowering). Stack-based fills (#11) remain deferred.
@@ -43,10 +43,26 @@ Compare `-O2` ROM bytes, emulator cycles and checksums for `k_struct`, `k_struct
 
 ## 2B: Memory arithmetic and traversal
 
-Use 2A's cursor costs when choosing a legal field order. Compare both traversal
-directions including spill and reload costs. In the reverse `k_plane_write`
-checksum HL holds the sum, not a pointer. Measure the cost of moving the sum
-before using HL for memory arithmetic. Reject schedules that break a carry chain.
+The [selector](../llvm/lib/Target/V6Clang/V6ClangISelDAGToDAG.cpp) combines
+a simple, single-use word load, add or subtract, and store to the same pointer.
+The load chain must feed the store directly or through a single-use join whose
+other dependencies are preserved. Volatile and atomic accesses are excluded.
+The [expander](../llvm/lib/Target/V6Clang/V6ClangInstrInfo.cpp) uses `ADD M`
+and `ADC M` for addition. Subtraction loads each destination byte into A before
+`SUB` or `SBB` to preserve operand order. `INX H` leaves carry intact. Restore
+the pointer if live, or advance it to the following field when requested.
+
+The [pre-allocation planner](../llvm/lib/Target/V6Clang/V6ClangAccumulatorPlanning.cpp)
+can load two adjacent source words before updating two adjacent destinations
+when the common base and byte offsets prove the ranges disjoint. Both operands
+and the pointer occupy all three pairs. Keep the original load order for a
+live-through virtual value or an outgoing control-flow edge. This choice is
+local, not a general forward/reverse loop cost model. The [regressions](../tests/lit/CodeGen/V6Clang/word-update.ll)
+cover both schedules, borrow, pointer restoration, overlap and volatile access.
+
+The reverse `k_plane_write` checksum holds the sum in HL rather than a pointer.
+It needs a different allocation strategy; `k_pressure` and `k_plane_write`
+did not improve in this batch.
 
 ## Measurements
 
@@ -69,6 +85,14 @@ In `k_structs`, HL already equals `DE + 3` after the second field store.
 One `INX H` replaces `LXI H, 4; DAD D`, saving 16 cycles per iteration.
 The other focus kernels (`k_struct`, `k_columns`, `k_pressure` and
 `k_plane_write`) were unchanged.
+
+2B compared with 2A, with unchanged checksums and JPEG screen output:
+
+| Workload | Before 2B | After 2B | ROM bytes before / after |
+| --- | ---: | ---: | ---: |
+| `k_structs` | 70,764 | 67,408 | 415 / 393 |
+| `k_sort` | 160,544 | 156,512 | 197 / 193 |
+| Fixed-point JPEG renderer | 75,441,724 | 75,366,460 | 4,711 / 4,707 |
 
 ## 2C: Bitreader (#13)
 
