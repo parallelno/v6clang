@@ -16,7 +16,7 @@ Keep the original roadmap IDs for cross-reference.
 | 5 follow-up | Reduce dynamic copy register pressure | Countdown conversion implemented for fill and checksum loops. The copy loop already ran without spills. |
 | 8 | Perform multi-byte arithmetic directly against memory | 2B: in-place i16 add and subtract implemented. |
 | 9 | Schedule independent structure field accesses | 2B: contiguous pairs of independent word updates implemented. |
-| 10 | Account for register pressure when choosing traversal order | Local preload guard and page reduction implemented. General traversal planning remains open. |
+| 10 | Account for register pressure when choosing traversal order | 2D: pressure-scored arithmetic traversal and bidirectional source cursors implemented. |
 
 Phase 3 retains #12 (loop-invariant immediate patching), #14 (serpentine
 traversal) and #15 (switch lowering). Stack-based fills (#11) remain deferred.
@@ -124,3 +124,42 @@ The [loop regressions](../tests/lit/CodeGen/V6Clang/page-and-bit-loops.c)
 compile to 83 and 48 bytes at `-Os` (102 and 60 with both passes disabled).
 At `-O2` and `-Os`, emulator sums matched direct bit indexing for zero,
 all-one, alternating, mixed and alternating high-bit-only refill streams.
+
+## 2D: Pressure-aware traversal
+
+A traversal is the order in which the compiler evaluates independent
+dependencies. It does not reverse loop iterations. The [planner](../llvm/lib/Target/V6Clang/V6ClangAccumulatorPlanning.cpp)
+works before allocation, while each virtual register has one definition.
+For arithmetic regions of 4 to 64 instructions with more than three input
+words, it compares the original order with two dependency-first orders.
+These visit word outputs from opposite ends and leave independent byte
+outputs until last. Memory accesses, calls and live physical flags separate
+regions. No arithmetic moves across these boundaries.
+
+The score estimates evictions from BC, DE and HL. Both operands must fit
+before their last uses release space for the result. An HL-only value can
+also displace another HL-only value. Only a strictly lower estimate changes
+the order. The score models local reuse, not the allocator's full live ranges.
+The [MIR tests](../tests/lit/CodeGen/V6Clang/word-traversal.ll) cover an
+interleaved computation, live flags and a region that fits in three pairs.
+
+For adjacent word updates, the destination advances while the source can
+step forward or backward by two bytes. Preloading requires disjoint source
+and destination ranges and no extra live-through value. The pressure check
+follows single-successor paths, considering only the incoming PHI edge,
+and declines on a branch or exhausted scan budget. The [cursor test](../tests/lit/CodeGen/V6Clang/word-update.ll)
+checks three decrements from the high byte of one word to the low byte of
+its predecessor. The exchange pass removes the surrounding swaps.
+
+| `k_pressure` at `-O2` | Before 2D | After 2D |
+| --- | ---: | ---: |
+| Adjusted cycles | 46,540 | 42,056 |
+| Adjusted ROM bytes | 379 | 361 |
+| `SHLD` per iteration | 14 | 13 |
+| `LHLD` / `LXI` per iteration | 9 / 9 | 8 / 8 |
+| `XCHG` per iteration | 18 | 11 |
+
+The checksum remains `0x20C7`. The sum over all 256 byte inputs matched
+the host reference (`0xBA82`) at `-O2` and `-Os`. Eight loop-carried words
+still exceed the three available pairs. The kernel remains 2,056 cycles
+above the 40,000-cycle target.

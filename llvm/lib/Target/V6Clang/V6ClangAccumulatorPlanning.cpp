@@ -10,6 +10,8 @@
 #include "V6Clang.h"
 #include "V6ClangRegisterInfo.h"
 #include "MCTargetDesc/V6ClangMCTargetDesc.h"
+#include "llvm/ADT/DenseMap.h"
+#include "llvm/ADT/SmallPtrSet.h"
 #include "llvm/ADT/SmallSet.h"
 #include "llvm/CodeGen/MachineFunctionPass.h"
 #include "llvm/CodeGen/MachineInstrBuilder.h"
@@ -45,6 +47,8 @@ public:
 } // end anonymous namespace
 
 char V6ClangAccumulatorPlanning::ID = 0;
+static RegisterPass<V6ClangAccumulatorPlanning> PlanningPass(
+  DEBUG_TYPE, "V6CLANG Accumulator Planning", false, false);
 
 // Match a dense record written through a single pointer PHI. SelectionDAG
 // may schedule the independent fields in reverse order. Thread one pointer
@@ -223,23 +227,40 @@ static bool foldDistanceBranch(MachineBasicBlock &MBB, MachineInstr &Br,
 }
 
 static bool hasLiveThroughValue(const MachineInstr &LastUpdate) {
-  const auto &MBB = *LastUpdate.getParent();
-  if (!MBB.succ_empty())
-    return true;
   SmallSet<Register, 8> Defined;
-  for (auto Pos = std::next(LastUpdate.getIterator()); Pos != MBB.instr_end(); ++Pos) {
-    if (Pos->isDebugInstr())
-      continue;
-    for (const auto &Op : Pos->operands()) {
-      if (!Op.isReg() || !Op.getReg().isVirtual())
-        continue;
-      if (Op.isDef())
-        Defined.insert(Op.getReg());
-      else if (Op.readsReg() && !Defined.contains(Op.getReg()))
+  const MachineBasicBlock *Block = LastUpdate.getParent();
+  const MachineBasicBlock *Pred = nullptr;
+  auto Pos = std::next(LastUpdate.getIterator());
+  unsigned Budget = 128;
+  for (;;) {
+    for (; Pos != Block->instr_end(); ++Pos) {
+      if (!Budget--)
         return true;
+      if (Pos->isDebugInstr())
+        continue;
+      if (Pos->isPHI()) {
+        for (unsigned Index = 1; Index < Pos->getNumOperands(); Index += 2)
+          if (Pos->getOperand(Index + 1).getMBB() == Pred &&
+              !Defined.contains(Pos->getOperand(Index).getReg()))
+            return true;
+      } else {
+        for (const auto &Use : Pos->uses())
+          if (Use.isReg() && Use.getReg().isVirtual() && Use.readsReg() &&
+              !Defined.contains(Use.getReg()))
+            return true;
+      }
+      for (const auto &Def : Pos->defs())
+        if (Def.getReg().isVirtual())
+          Defined.insert(Def.getReg());
     }
+    if (Block->succ_empty())
+      return false;
+    if (Block->succ_size() != 1 || !Budget--)
+      return true;
+    Pred = Block;
+    Block = *Block->succ_begin();
+    Pos = Block->instr_begin();
   }
-  return false;
 }
 
 static bool scheduleWordSource(MachineInstr &Update, MachineRegisterInfo &MRI,
@@ -285,7 +306,7 @@ static bool scheduleWordSource(MachineInstr &Update, MachineRegisterInfo &MRI,
       Step->getOperand(1).getSubReg())
     return false;
   uint16_t Offset = Distance->getOperand(1).getImm();
-  if (Offset < 6 || Offset == UINT16_MAX)
+  if (Offset < 4 || Offset == UINT16_MAX)
     return false;
   MachineInstr *FirstAddress = nullptr;
   for (auto &Use : MRI.use_nodbg_instructions(Base)) {
@@ -300,8 +321,11 @@ static bool scheduleWordSource(MachineInstr &Update, MachineRegisterInfo &MRI,
     return false;
   auto *FirstOffset = MRI.getVRegDef(FirstAddress->getOperand(2).getReg());
   if (!FirstOffset || FirstOffset->getOpcode() != V6Clang::LXI ||
-      !FirstOffset->getOperand(1).isImm() || FirstOffset->getOperand(1).getTargetFlags() ||
-      FirstOffset->getOperand(1).getImm() != Offset - 2)
+      !FirstOffset->getOperand(1).isImm() || FirstOffset->getOperand(1).getTargetFlags())
+    return false;
+  uint16_t Start = FirstOffset->getOperand(1).getImm();
+  int Stride = int(Offset) - int(Start);
+  if (Start < 4 || Start == UINT16_MAX || (Stride != 2 && Stride != -2))
     return false;
   auto FirstLoad = std::next(FirstAddress->getIterator());
   auto *FirstValue = MRI.getVRegDef(Update.getOperand(1).getReg());
@@ -311,7 +335,8 @@ static bool scheduleWordSource(MachineInstr &Update, MachineRegisterInfo &MRI,
     return false;
   Register Source = FirstAddress->getOperand(0).getReg();
   MRI.clearKillFlags(Source);
-  BuildMI(MBB, Update, Address->getDebugLoc(), TII.get(V6Clang::V6CLANG_INX16),
+  unsigned Advance = Stride > 0 ? V6Clang::V6CLANG_INX16 : V6Clang::V6CLANG_DCX16;
+  BuildMI(MBB, Update, Address->getDebugLoc(), TII.get(Advance),
           Address->getOperand(0).getReg()).addReg(Source).addImm(2);
   MBB.splice(Update.getIterator(), &MBB, Load->getIterator());
   MRI.markUsesInDebugValueAsUndef(Distance->getOperand(0).getReg());
@@ -380,6 +405,132 @@ static bool advanceWordUpdates(MachineBasicBlock &MBB, const TargetInstrInfo &TI
     Changed = true;
   }
   return Changed;
+}
+
+using WordOrder = SmallVector<MachineInstr *, 32>;
+
+static bool scheduleWords(MachineBasicBlock &MBB, MachineRegisterInfo &MRI,
+                          const WordOrder &Original, MachineBasicBlock::iterator End) {
+  if (Original.size() < 4 || Original.size() > 64)
+    return false;
+  auto IsWord = [&](Register Reg) {
+    return V6Clang::GR16RegClass.hasSubClassEq(MRI.getRegClass(Reg));
+  };
+  SmallPtrSet<MachineInstr *, 32> Region(Original.begin(), Original.end());
+  SmallSet<Register, 8> Inputs;
+  DenseMap<Register, unsigned> Uses;
+  for (auto *MI : Original)
+    for (const auto &Use : MI->explicit_uses()) {
+      Register Reg = Use.getReg();
+      ++Uses[Reg];
+      if (IsWord(Reg) && !Region.contains(MRI.getVRegDef(Reg)))
+        Inputs.insert(Reg);
+    }
+  if (Inputs.size() <= 3)
+    return false;
+
+  auto Cost = [&](const WordOrder &Sequence) {
+    auto Remaining = Uses;
+    SmallVector<Register, 4> Resident;
+    unsigned Evictions = 0;
+    auto Touch = [&](Register Reg) {
+      if (!IsWord(Reg))
+        return;
+      auto Found = llvm::find(Resident, Reg);
+      if (Found != Resident.end())
+        Resident.erase(Found);
+      if (MRI.getRegClass(Reg) == &V6Clang::GR16PtrRegClass) {
+        auto Other = llvm::find_if(Resident, [&](Register Live) {
+          return MRI.getRegClass(Live) == &V6Clang::GR16PtrRegClass;
+        });
+        if (Other != Resident.end()) {
+          Resident.erase(Other);
+          ++Evictions;
+        }
+      }
+      Resident.push_back(Reg);
+      if (Resident.size() > 3) {
+        Resident.erase(Resident.begin());
+        ++Evictions;
+      }
+    };
+    for (auto *MI : Sequence) {
+      for (const auto &Use : MI->explicit_uses())
+        Touch(Use.getReg());
+      for (const auto &Use : MI->explicit_uses())
+        --Remaining[Use.getReg()];
+      llvm::erase_if(Resident, [&](Register Reg) { return !Remaining.lookup(Reg); });
+      Touch(MI->getOperand(0).getReg());
+      if (!Resident.empty() && !Remaining.lookup(Resident.back()))
+        Resident.pop_back();
+    }
+    return Evictions;
+  };
+  WordOrder Best = Original;
+  unsigned BestCost = Cost(Best);
+  WordOrder Roots;
+  for (auto *MI : Original)
+    if (llvm::none_of(MRI.use_nodbg_instructions(MI->getOperand(0).getReg()),
+                      [&](MachineInstr &User) { return Region.contains(&User); }))
+      Roots.push_back(MI);
+  for (bool Reverse : {true, false}) {
+    if (!BestCost)
+      break;
+    WordOrder Candidate;
+    auto Pending = Region;
+    auto Visit = [&](auto &Self, MachineInstr *MI) -> void {
+      if (!MI || !Pending.erase(MI))
+        return;
+      for (auto &Use : MI->explicit_uses())
+        Self(Self, MRI.getVRegDef(Use.getReg()));
+      Candidate.push_back(MI);
+    };
+    for (unsigned Index = 0; Index < Roots.size(); ++Index) {
+      auto *Root = Roots[Reverse ? Roots.size() - Index - 1 : Index];
+      if (IsWord(Root->getOperand(0).getReg()))
+        Visit(Visit, Root);
+    }
+    for (auto *Root : Roots)
+      Visit(Visit, Root);
+    unsigned Score = Cost(Candidate);
+    if (Score < BestCost) {
+      BestCost = Score;
+      Best = Candidate;
+    }
+  }
+  if (Best == Original)
+    return false;
+  for (auto *MI : Best) {
+    for (auto &Use : MI->explicit_uses())
+      Use.setIsKill(false);
+    MBB.splice(End, &MBB, MI->getIterator());
+  }
+  return true;
+}
+
+static bool planWordTraversal(MachineBasicBlock &MBB, MachineRegisterInfo &MRI) {
+  if (!MRI.isSSA())
+    return false;
+  WordOrder Region;
+  bool Changed = false;
+  for (auto Pos = MBB.getFirstNonPHI(); Pos != MBB.end(); ++Pos) {
+    unsigned Opc = Pos->getOpcode();
+    bool Arithmetic = Opc == V6Clang::V6CLANG_ADD16 || Opc == V6Clang::V6CLANG_XOR16 ||
+                      Opc == V6Clang::V6CLANG_XOR_SWAP16 || Opc == V6Clang::V6CLANG_ROTL16_1 ||
+                      Opc == V6Clang::V6CLANG_BUILD_PAIR || Opc == V6Clang::INRr;
+    if (Arithmetic && !Pos->isBundled() && !Pos->getPreInstrSymbol() &&
+        !Pos->getPostInstrSymbol() && llvm::all_of(Pos->operands(), [](const MachineOperand &Op) {
+          return Op.isReg() && (Op.isImplicit() ? Op.isDef() && Op.isDead() && Op.getReg().isPhysical()
+                                               : Op.getReg().isVirtual() && !Op.isUndef());
+        })) {
+      if (Region.size() <= 64)
+        Region.push_back(&*Pos);
+      continue;
+    }
+    Changed |= scheduleWords(MBB, MRI, Region, Pos);
+    Region.clear();
+  }
+  return Changed | scheduleWords(MBB, MRI, Region, MBB.end());
 }
 
 static bool planPageReduction(MachineBasicBlock &MBB, MachineRegisterInfo &MRI,
@@ -488,6 +639,7 @@ bool V6ClangAccumulatorPlanning::runOnMachineFunction(MachineFunction &MF) {
     Changed |= advanceWordUpdates(MBB, TII);
     Changed |= reuseDoubleZero(MBB, MF.getRegInfo());
     Changed |= planPageReduction(MBB, MF.getRegInfo(), TII);
+    Changed |= planWordTraversal(MBB, MF.getRegInfo());
     // A sentinel byte dies in the zero test. Keeping it in A avoids
     // saving a live-through accumulator on each trip around the scan.
     auto &MRI = MF.getRegInfo();

@@ -41,6 +41,35 @@ define void @paired(ptr %base) {
   ret void
 }
 
+; CHECK-LABEL: descending_source:
+; CHECK: DAD
+; CHECK: MOV {{[A-L]}}, M
+; CHECK: DCX H
+; CHECK-NEXT: DCX H
+; CHECK-NEXT: DCX H
+; CHECK-NEXT: MOV A, M
+; CHECK-NOT: DAD
+; CHECK: ADC M
+; CHECK-NOT: DAD
+; CHECK: ADC M
+; CHECK: RET
+define void @descending_source(ptr %base) {
+  %next = getelementptr i16, ptr %base, i16 1
+  %src = getelementptr i16, ptr %base, i16 3
+  %src2 = getelementptr i16, ptr %base, i16 2
+  %dx = load i16, ptr %src, align 1
+  %x = load i16, ptr %base, align 1
+  %sum = add i16 %dx, %x
+  store i16 %sum, ptr %base, align 1
+  %dy = load i16, ptr %src2, align 1
+  %y = load i16, ptr %next, align 1
+  %sum2 = add i16 %dy, %y
+  store i16 %sum2, ptr %next, align 1
+  br label %exit
+exit:
+  ret void
+}
+
 ; CHECK-LABEL: live_word:
 ; CHECK-NOT: SHLD
 ; CHECK: ADC M

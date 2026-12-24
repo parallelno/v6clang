@@ -253,18 +253,23 @@ bool V6ClangXchgOpt::runOnMachineFunction(MachineFunction &MF) {
       }
       auto J = std::next(I);
       if (J != E && (J->getOpcode() == V6Clang::INX || J->getOpcode() == V6Clang::DCX)) {
-        auto Last = std::next(J);
+        auto Last = J;
         auto Plain = [](const MachineInstr &MI) {
           return !MI.isBundled() && !MI.getFlags() && !MI.getPreInstrSymbol() &&
                  !MI.getPostInstrSymbol();
         };
         Register Pair = J->getOperand(0).getReg();
+        while (Last != E && Last->getOpcode() == J->getOpcode() && Plain(*Last) &&
+               Last->getOperand(0).getReg() == Pair && Last->getOperand(1).getReg() == Pair)
+          ++Last;
         if (Last != E && Last->getOpcode() == V6Clang::XCHG &&
             (Pair == V6Clang::DE || Pair == V6Clang::HL) &&
-            Plain(*I) && Plain(*J) && Plain(*Last)) {
+            Plain(*I) && Plain(*Last)) {
           Register Other = Pair == V6Clang::DE ? V6Clang::HL : V6Clang::DE;
-          J->getOperand(0).setReg(Other);
-          J->getOperand(1).setReg(Other);
+          for (auto Step = J; Step != Last; ++Step) {
+            Step->getOperand(0).setReg(Other);
+            Step->getOperand(1).setReg(Other);
+          }
           MBB.erase(Last);
           I = MBB.erase(I);
           FoldedStep = Changed = true;
