@@ -1,0 +1,182 @@
+# Phase 3: Immediate operands and dispatch
+
+An invariant is a value that stays fixed for one invocation of a loop. It
+can change on the next outer iteration. A patch site is an instruction whose
+immediate bytes are written at runtime. O61 uses a patch site as spill storage:
+`SHLD` writes two consecutive bytes of `LXI`, or `STA` writes one byte of
+`MVI`. `MO_PATCH_IMM` and a label identify the operand at instruction offset
+`+1`. A patched operand is not a compile-time constant.
+
+```mermaid
+flowchart LR
+  A[Static stack eligibility] --> B[O61 spill and reload selection]
+  B --> C[Patch writer and labeled reload]
+  C --> D{Single use and high byte proven zero?}
+  D -->|No| E[Keep word reload]
+  D -->|Yes| F[Check control flow, aliases and cost]
+  F -->|Safe and cheaper| G[Patch the arithmetic operand directly]
+  F -->|Otherwise| E
+```
+
+## Work order
+
+| Batch | Scope | Decision |
+| --- | --- | --- |
+| 3A (#12) | Reuse an existing word patch for a byte operand | Implemented for zero-high unsigned bounds. |
+| 3B (#15) | Dense byte switches | Compare dispatch strategies including register preservation. |
+| 3C (#14) | Alternating row direction | Require an independent, order-insensitive nest with a measurable row reset cost. |
+| Follow-up | Spill placement | Treat changing loop state separately from invariants. |
+
+Keep stack-pointer streaming deferred. Do not add comparison kernels or
+change their C algorithms. The [current report](../tests/benchmarks/results.md)
+has a 0.852x geometric mean against x80cc `-O3` over 20 timed kernels.
+
+## Assembly survey
+
+Use the [runner](../tests/benchmarks/run_benchmarks.py) sources and target
+`i8080-unknown-v6clang`. Emit `-S` for the five shared programs at `-O1`,
+`-O2` and `-Os`; compile the nonrecursive comparison fixture at `-O2` with
+each of the 25 `KERNEL` definitions and `k_none`. Generate the JPEG and LZ4
+payload headers with the runner and inspect both measured and empty entries.
+The four handwritten runtime benchmarks are regression controls, not compiler
+optimization sites.
+
+At `-O2`, count distinct O61 labels inside backward jump spans. Flag a label
+if at least one enclosing span has no direct `STA` or `SHLD` to that label.
+This screens existing reloads only. It is neither a dominance proof nor a
+dynamic frequency measurement. Layout can omit paths or include unrelated
+blocks. Counts include emitted functions, even if not linked into the ROM.
+
+| Assembly unit | Patch sites in spans | Flagged | Interpretation |
+| --- | ---: | ---: | --- |
+| bsort / fib_crc / lfsr16 | 1 / 2 / 1 | 0 / 0 / 0 | No lead from this screen. |
+| fannkuch | 7 | 1 | `CPI` already consumes the patched byte at `-O2` and `-Os`. |
+| sieve | 6 | 1 | Word stride feeds address arithmetic; no immediate `DAD` on 8080. |
+| Comparison module, `KERNEL=k_pressure` | 59 | 2 | `k_sort` and `k_structs` bounds, not `k_pressure` state. |
+| LZ4 | 9 | 4 | Full pointers, short-circuit byte compares and shared slot reads. |
+| JPEG | 57 | 10 | Includes duplicate code in `main` and `k_jpeg_unpack`. |
+
+Count the common kernel module once. Separately check each generated `main`:
+only `k_sort` has a flagged site there. `k_structs` and `k_strings` call the
+out-of-line functions. `k_structs` has additional references to the bound
+slot; classify every reference before considering reuse. Do not split an
+`SHLD` into two noncontiguous immediate fields. LZ4 reads the end pointer
+as a full word elsewhere. JPEG's `MVI A, patched; ADD H` costs 12 cycles,
+the same as `MOV A,H; ADI patched`. Do not count this as a speedup.
+
+## 3A: Bound patch
+
+The [sort loop](../tests/benchmarks/src/x80cc_kernels.c#L93) compares an
+incrementing word index against a bound in 1..31. The bound is invariant for
+one inner loop, not the entire function. The signed array-element comparison
+is unrelated. The existing [MVI fold](../llvm/lib/Target/V6Clang/V6ClangPeephole.cpp)
+already transfers byte patch labels to ALU consumers. The new fold runs after
+allocation and leaves the policy for generating self-modifying code unchanged.
+
+| Location | Before | After |
+| --- | --- | --- |
+| Outer writer, `H=0` and `A=L` | `SHLD bound+1` | `STA bound+1` |
+| Inner latch | `bound: LXI D,0; MOV A,C; SUB E; MOV A,B; SBB D; JC loop` | `MOV A,C; bound: SUI 0; MOV A,B; SBI 0; JC loop` |
+
+`SUI` sets the low-byte borrow. `MOV` preserves it and `SBI 0` subtracts
+the known zero high byte plus borrow. This retains the full unsigned word
+comparison even for an index above 255. Never write a word into the new
+one-byte field: the second byte would overwrite the next opcode.
+
+### Paired experiment
+
+Extract `k_sort` with `llvm-extract` from optimized target IR, compile with
+`llc -march=v6clang -O2`, and link with a common driver defining `int arr[32]`
+and returning `k_sort()`. Reassemble the unmodified control and a copy with
+only the two substitutions above. Run both with `run_kernel_rom`. For the
+early alternative, truncate both operands of the unsigned latch comparison
+to `i8` in the extracted IR before `llc`.
+
+| Isolated ROM | Raw bytes | Raw cycles | HL |
+| --- | ---: | ---: | --- |
+| Control, object and reassembled versions | 233 | 161,280 | `0x06A0` |
+| Early comparison narrowing | 231 | 183,996 | `0x06A0` |
+| Late assembly substitution | 232 | 159,172 | `0x06A0` |
+
+The early form introduces five `STA` sites and a `PUSH`/`POP` pair in the
+loop body. The late form saves four cycles per comparison and four per write:
+`496 * 4 + 31 * 4 = 2,108` cycles. The full runner confirmed the same saving
+for inlined `k_sort`: 193 to 192 adjusted bytes and 156,512 to 154,404 cycles
+(-1.35%), checksum `0x06A0`. No other report row changed.
+
+### Implementation and coverage
+
+O61 records private HL word patches before it can remove the last static
+slot. The peephole uses that provenance, not the presence of a surviving
+stack object. It excludes functions with debug subprograms, calls or inline
+assembly and rejects shared storage. The writer must dominate the loop
+header from outside the loop. The latch must end in `JC` or `JNC` to it.
+
+The [C regression](../tests/lit/CodeGen/V6Clang/patched-word-bound.c) checks
+the patch at `-O2` and `-Os`, an unknown high byte, disabled O61 and debug
+object emission. The object relocation targeted `SUI+1`. Separate emulator
+runs repeated the patched 1..31 case and exercised the word fallback with
+limits 0, 1, 31, 255 and 256, including zero trips and crossing `0x00ff`.
+Both modes matched the host reference (`0xF460`).
+
+### Implementation gates
+
+1. Start from [O61](../llvm/lib/Target/V6Clang/V6ClangSpillPatchedReload.cpp)
+   ownership, before debug frame references are finalized. Retain static-stack,
+   writable-code and opt-out conditions. Require one writer and one labeled
+   reload, no secondary reads, address escapes, shared slots or word-sized
+   debug references. Reject ambiguous metadata. Do not rely on label spelling.
+2. Prove the writer dominates the inner loop and the patch remains unchanged
+   on every incoming path and backedge. In the first version require a local
+   zero definition of H and `MOV L,A` with no clobber or alternate entry.
+   Reject opaque calls, inline assembly, bundles and unmodeled effects.
+3. Match a complete unsigned borrow chain using the loaded pair's low and
+   high halves. Require the pair and its aliases dead on all outgoing edges,
+   no other entry or symbol in the sequence and no intervening flag use.
+   Preserve A, flags and debug locations. Transfer the patch label and target
+   flag only to `SUI`. Recompute liveness and verify the emitted relocation.
+4. Use [target costs](../llvm/lib/Target/V6Clang/V6ClangInstrCost.h) for the
+   writer and each use, including any new moves. Keep the original on ties.
+   Check size mode independently. Do not duplicate a patch for an unproven win.
+5. Test matches and refusals with MIR and end-to-end C. Include bounds 0, 1,
+   31, 255 and 256; indices just below, equal, above and crossing `0x00ff`;
+   zero trips, repeated outer invocations, live pair halves, unknown H,
+   changed A, shared readers, non-dominating writers and O61 disabled.
+
+## 3B: Switch lowering
+
+The [eight-way dispatch](../tests/benchmarks/src/x80cc_kernels.c#L451) masks
+the selector with 7 and branches through a compare tree beginning with
+`CPI 3; JM` and `CPI 5; JP`. Baseline: 200 bytes, 60,184 cycles, `0x0766`.
+First count comparisons and taken paths for the actual 192 selectors.
+Compare the current tree with a balanced unsigned tree and a dense table
+including bounds checks, table bytes, relocations, live HL preservation
+and spills. [Target lowering](../llvm/lib/Target/V6Clang/V6ClangISelLowering.cpp)
+expands `BR_JT` and `BRIND`; do not enable generic tables without selection,
+assembly, object and linker support. Retain tree fallback for sparse cases,
+size regressions or unsupported relocations. Test all selector values,
+default, holes, nonzero minima and shared destinations.
+
+## 3C: Traversal and spills
+
+Serpentine traversal reverses alternate rows to reuse a cursor instead of
+resetting it. Require proven independent row elements, no observable access
+order changes and a reset cost exceeding direction control and extra spills.
+`k_columns` writes a volatile port, JPEG emits ordered plane stores, and
+sorting and prefix flips depend on prior writes. Do not reverse these loops
+wholesale. Defer implementation until a legal, profitable nest is identified.
+
+`k_pressure` changes all eight state words. Its 361-byte, 42,056-cycle
+baseline (`0x20C7`) is a spill-placement problem, not evidence for #12.
+Track per-iteration `SHLD`, `LHLD`, patched `LXI` and `XCHG` against the
+[2D measurements](plan_phase2_address_and_flags.md). Require a net cycle
+win, not merely fewer spill instructions.
+
+## Validation
+
+Mirror changed backend files into `llvm-project` before rebuilding. Run
+focused `-verify-machineinstrs` tests, `tests/run_all.py --no-benchmarks`,
+and the complete benchmark runner into a separate report. Compare all
+checksums, ROM sizes, cycles, LZ4 bytes and JPEG screen output with the
+baseline. Treat the existing Windows `debug-v6asm-mixed.test` path mismatch
+separately. Publish only verified runner results, not assembly projections.

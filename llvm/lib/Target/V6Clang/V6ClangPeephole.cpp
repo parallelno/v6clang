@@ -17,10 +17,14 @@
 //===----------------------------------------------------------------------===//
 
 #include "V6Clang.h"
+#include "V6ClangInstrCost.h"
+#include "V6ClangInstrInfo.h"
 #include "V6ClangMachineFunctionInfo.h"
 #include "MCTargetDesc/V6ClangMCTargetDesc.h"
 #include "llvm/ADT/DenseSet.h"
 #include "llvm/CodeGen/LivePhysRegs.h"
+#include "llvm/CodeGen/MachineDominators.h"
+#include "llvm/CodeGen/MachineLoopInfo.h"
 #include "llvm/CodeGen/MachineFrameInfo.h"
 #include "llvm/CodeGen/MachineFunctionPass.h"
 #include "llvm/CodeGen/MachineInstrBuilder.h"
@@ -1950,6 +1954,118 @@ bool V6ClangPeephole::foldPairCopyRoundTrip(MachineBasicBlock &MBB) {
   return Changed;
 }
 
+static bool storesZeroExtendedA(MachineInstr &Store, const TargetRegisterInfo &TRI) {
+  auto Pos = Store.getIterator();
+  auto Begin = Store.getParent()->instr_begin();
+  if (Pos == Begin)
+    return false;
+  --Pos;
+  if (Pos->getOpcode() != V6Clang::MOVrr ||
+      Pos->getOperand(0).getReg() != V6Clang::L ||
+      Pos->getOperand(1).getReg() != V6Clang::A || Pos->getOperand(1).isUndef() ||
+      Pos->isBundled() || Pos->getPreInstrSymbol() || Pos->getPostInstrSymbol())
+    return false;
+  while (Pos != Begin) {
+    --Pos;
+    if (Pos->isCall() || Pos->isInlineAsm() || Pos->isBundled() || Pos->isTerminator() ||
+        Pos->getPreInstrSymbol() || Pos->getPostInstrSymbol() || Pos->isPosition())
+      return false;
+    if (Pos->modifiesRegister(V6Clang::H, &TRI))
+      return Pos->getOpcode() == V6Clang::MVIr && Pos->getOperand(0).getReg() == V6Clang::H &&
+             Pos->getOperand(1).isImm() && !Pos->getOperand(1).getTargetFlags() &&
+             Pos->getOperand(1).getImm() == 0;
+  }
+  return false;
+}
+
+static bool foldPatchedBounds(MachineFunction &MF) {
+  const auto &Info = *MF.getInfo<V6ClangMachineFunctionInfo>();
+  if (!Info.hasPrivateWordPatches() || !MF.getRegInfo().tracksLiveness())
+    return false;
+  using namespace V6ClangCost;
+  auto Mode = getV6ClangOptMode(MF);
+  if (!(STA + ALUimm * 2).isCheaperThan(SHLD + LXI + ALUreg * 2, Mode))
+    return false;
+  const auto &TRI = *MF.getSubtarget().getRegisterInfo();
+  const auto &TII = *MF.getSubtarget().getInstrInfo();
+  DenseMap<const MCSymbol *, MachineInstr *> Writers;
+  SmallVector<MachineInstr *, 4> Loads;
+  for (auto &Block : MF) {
+    for (auto &MI : Block) {
+      if (MI.isInlineAsm() || MI.isCall())
+        return false;
+      if (MI.getOpcode() == V6Clang::LXI && MI.getPreInstrSymbol() &&
+          Info.isPrivateWordPatch(MI.getPreInstrSymbol()))
+        Loads.push_back(&MI);
+      for (const auto &Op : MI.operands()) {
+        if (!Op.isMCSymbol() || !Info.isPrivateWordPatch(Op.getMCSymbol()))
+          continue;
+        auto *Symbol = Op.getMCSymbol();
+        if (!Writers.try_emplace(Symbol, &MI).second || MI.getOpcode() != V6Clang::SHLD ||
+            Op.getTargetFlags() != V6ClangII::MO_PATCH_IMM || MI.isBundled() || MI.getFlags() ||
+            MI.getOperand(0).getReg() != V6Clang::HL || MI.getOperand(0).isUndef() ||
+            MI.getPreInstrSymbol() || MI.getPostInstrSymbol())
+          Writers[Symbol] = nullptr;
+      }
+    }
+  }
+  if (Loads.empty())
+    return false;
+  MachineDominatorTree Dom(MF);
+  MachineLoopInfo Loops(Dom);
+  bool Changed = false;
+  for (auto *Load : Loads) {
+    auto *Symbol = Load->getPreInstrSymbol();
+    auto *Writer = Writers.lookup(Symbol);
+    auto &Block = *Load->getParent();
+    auto *Loop = Loops.getLoopFor(&Block);
+    if (!Writer || !Loop || !Dom.isReachableFromEntry(&Block) ||
+      Loop->contains(Writer->getParent()) || Load->getFlags() ||
+        !Dom.dominates(Writer->getParent(), Loop->getHeader()) ||
+        !storesZeroExtendedA(*Writer, TRI) || Load->isBundled() || Load->getPostInstrSymbol() ||
+        Load->getOperand(1).getTargetFlags() != V6ClangII::MO_PATCH_IMM ||
+        std::distance(Load->getIterator(), Block.instr_end()) < 6)
+      continue;
+    Register Pair = Load->getOperand(0).getReg();
+    auto Low = std::next(Load->getIterator());
+    auto Sub = std::next(Low);
+    auto High = std::next(Sub);
+    auto Borrow = std::next(High);
+    auto Jump = std::next(Borrow);
+    if ((Jump->getOpcode() != V6Clang::JC && Jump->getOpcode() != V6Clang::JNC) ||
+      Jump->isBundled() || Jump->getOperand(0).getMBB() != Loop->getHeader() ||
+        std::next(Jump) != Block.instr_end() ||
+        std::any_of(Low, Jump, [](const MachineInstr &MI) {
+          return MI.isBundled() || MI.getPreInstrSymbol() || MI.getPostInstrSymbol() || MI.getFlags();
+        }) || Low->getOpcode() != V6Clang::MOVrr || High->getOpcode() != V6Clang::MOVrr ||
+        Low->getOperand(0).getReg() != V6Clang::A || High->getOperand(0).getReg() != V6Clang::A ||
+        Low->readsRegister(Pair, &TRI) || High->readsRegister(Pair, &TRI) ||
+        Sub->getOpcode() != V6Clang::SUBr || Borrow->getOpcode() != V6Clang::SBBr ||
+        Sub->getOperand(2).getReg() != TRI.getSubReg(Pair, V6Clang::sub_lo) ||
+        Borrow->getOperand(2).getReg() != TRI.getSubReg(Pair, V6Clang::sub_hi))
+      continue;
+    LivePhysRegs Live(TRI);
+    Live.addLiveOuts(Block);
+    if (!Live.available(MF.getRegInfo(), Pair))
+      continue;
+    BuildMI(*Writer->getParent(), *Writer, Writer->getDebugLoc(), TII.get(V6Clang::STA))
+        .addReg(V6Clang::A).add(Writer->getOperand(1));
+    auto *Origin = Writer->getParent();
+    Writer->eraseFromParent();
+    Sub->setDesc(TII.get(V6Clang::SUI));
+    Sub->getOperand(2).ChangeToImmediate(0);
+    Sub->getOperand(2).setTargetFlags(V6ClangII::MO_PATCH_IMM);
+    Sub->setPreInstrSymbol(MF, Symbol);
+    Borrow->setDesc(TII.get(V6Clang::SBI));
+    Borrow->getOperand(2).ChangeToImmediate(0);
+    Load->eraseFromParent();
+    recomputeLivenessFlags(*Origin);
+    recomputeLivenessFlags(Block);
+    Changed = true;
+  }
+  return Changed;
+}
+
 bool V6ClangPeephole::runOnMachineFunction(MachineFunction &MF) {
   if (DisablePeephole)
     return false;
@@ -1995,6 +2111,7 @@ bool V6ClangPeephole::runOnMachineFunction(MachineFunction &MF) {
     Changed |= foldMviAluImm(MBB);
     Changed |= foldMviZeroToXraA(MBB);
   }
+  Changed |= foldPatchedBounds(MF);
   return Changed;
 }
 

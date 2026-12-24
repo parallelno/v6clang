@@ -335,6 +335,10 @@ bool V6ClangSpillPatchedReload::runOnMachineFunction(MachineFunction &MF) {
     // The first patched reload's immediate bytes are the slot's surviving
     // storage for every spill/reload in this frame index.
     MFI->setO61PatchSymbol(KV.first, Syms.front());
+    if (E.Spills.size() == 1 && E.Reloads.size() == 1 &&
+        E.Spills.front()->getOperand(0).getReg() == V6Clang::HL &&
+        !MF.getFunction().getSubprogram())
+      MFI->markPrivateWordPatch(Syms.front());
 
     // Rewrite every original spill as a per-source ladder (HL/DE/BC)
     // ending in one SHLD per winner. Address operand on each SHLD is

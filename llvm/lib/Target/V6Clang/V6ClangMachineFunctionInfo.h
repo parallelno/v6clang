@@ -11,6 +11,7 @@
 #define LLVM_LIB_TARGET_V6CLANG_V6ClangMACHINEFUNCTIONINFO_H
 
 #include "llvm/ADT/DenseMap.h"
+#include "llvm/ADT/SmallPtrSet.h"
 #include "llvm/CodeGen/MachineFunction.h"
 #include "llvm/IR/GlobalVariable.h"
 #include "llvm/MC/MCSymbol.h"
@@ -35,6 +36,7 @@ class V6ClangMachineFunctionInfo : public MachineFunctionInfo {
   /// O61 patch-site label for a frame index whose storage moved into reload
   /// instruction bytes. The value begins one byte after the label.
   DenseMap<int, MCSymbol *> O61PatchSymbols;
+  SmallPtrSet<const MCSymbol *, 4> PrivateWordPatches;
 
   /// Bytes pushed to preserve live argument pairs before frame-pointer setup.
   unsigned PrologueArgSaveSize = 0;
@@ -114,6 +116,16 @@ public:
   void setO61PatchSymbol(int FI, MCSymbol *Symbol) {
     O61PatchSymbols[FI] = Symbol;
   }
+
+  void markPrivateWordPatch(const MCSymbol *Symbol) {
+    PrivateWordPatches.insert(Symbol);
+  }
+
+  bool isPrivateWordPatch(const MCSymbol *Symbol) const {
+    return PrivateWordPatches.contains(Symbol);
+  }
+
+  bool hasPrivateWordPatches() const { return !PrivateWordPatches.empty(); }
 
   MCSymbol *getO61PatchSymbol(int FI) const {
     auto It = O61PatchSymbols.find(FI);
