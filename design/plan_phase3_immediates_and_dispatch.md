@@ -25,11 +25,11 @@ flowchart LR
 | 3A (#12) | Reuse an existing word patch for a byte operand | Implemented for zero-high unsigned bounds. |
 | 3B (#15) | Dense byte switches | Implemented compare reuse and unreachable default elimination. |
 | 3C (#14) | Alternating row direction | Deferred: no proven net saving in the measured nests. |
-| Follow-up | Spill placement | Keep an addend in DE instead of saving HL on the stack. |
+| Follow-up | Spill placement | Preserve an addend in DE and load patched operands into their final registers. |
 
 Keep stack-pointer streaming deferred. Do not add comparison kernels or
 change their C algorithms. The [current report](../tests/benchmarks/results.md)
-has a 0.849x geometric mean against x80cc `-O3` over 20 timed kernels.
+has a 0.848x geometric mean against x80cc `-O3` over 20 timed kernels.
 
 ## Assembly survey
 
@@ -229,6 +229,34 @@ cycles. The runner confirmed 361 to 357 bytes and 42,056 to 40,904 cycles
 (`0x20C7`), with all other workloads unchanged. The 256-input aggregate
 remained `0xBA82` at `-O2` and `-Os`;
 the inlined `-O2` driver exercised the fold.
+
+### Reload placement
+
+The exchange pass keeps patch instructions at their original addresses
+relative to their labels. It changes register operands, not the immediate
+fields or their writers. Three cases avoid moving a freshly reloaded value:
+
+* Two consecutive `LXI` loads into HL and DE followed by `XCHG` can load
+   directly into the opposite pairs.
+* Between two exchanges, rename H/L and D/E in register moves and XORs.
+   An `LXI B` reload is independent of the pair exchange. Memory operations
+   and implicit HL users such as `DAD` stop the match.
+* When a byte reload feeds both a word update and a later copy into A,
+   load A directly and copy it to E. `LHLD; DAD D; SHLD` leaves
+   A intact. The original byte register must be dead after the copy,
+   including through a live BC pair or a successor.
+
+In the inlined `k_pressure` loop, six exchanges and one `MOV A,C` disappear
+per iteration, plus six exchanges on exit. The emulator charges four cycles
+for `XCHG` and eight for `MOV A,C` (opcode `0x79`), giving
+`32 * (6 * 4 + 8) + 6 * 4 = 1,048` cycles. The backend's `MOVrr` estimate
+of four cycles understates this saving by 128 cycles. These transformations
+reduce both size and time under either estimate.
+
+The full runner measured 357 to 344 bytes and 40,904 to 39,856 cycles
+(`0x20C7`). The 256-input aggregate stayed `0xBA82` in both modes. `k_sort`
+and `k_longs` each saved two bytes and eight cycles; `sieve` saved one byte
+and four cycles in each V6CLANG build. No other workload changed.
 
 ## Validation
 

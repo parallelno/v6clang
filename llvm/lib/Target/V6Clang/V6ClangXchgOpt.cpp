@@ -227,6 +227,107 @@ bool V6ClangXchgOpt::tryXchg(MachineBasicBlock &MBB,
   return false;
 }
 
+static bool movableRegisterOp(const MachineInstr &Instr) {
+  return !Instr.isBundled() && !Instr.getFlags() && !Instr.getPostInstrSymbol() &&
+         (!Instr.getPreInstrSymbol() ||
+          ((Instr.getOpcode() == V6Clang::LXI || Instr.getOpcode() == V6Clang::MVIr) &&
+           Instr.getOperand(1).getTargetFlags() == V6ClangII::MO_PATCH_IMM));
+}
+
+static bool placeReloads(MachineBasicBlock &Block,
+                         MachineBasicBlock::iterator Swap) {
+  using namespace V6Clang;
+  if (!movableRegisterOp(*Swap) || Swap == Block.begin())
+    return false;
+  auto Second = std::prev(Swap);
+  if (Second == Block.begin() || !movableRegisterOp(*Second))
+    return false;
+  auto First = std::prev(Second);
+  if (!movableRegisterOp(*First))
+    return false;
+  if (First->getOpcode() == LXI && Second->getOpcode() == LXI) {
+    auto &Left = First->getOperand(0);
+    auto &Right = Second->getOperand(0);
+    if (!((Left.getReg() == HL && Right.getReg() == DE) ||
+          (Left.getReg() == DE && Right.getReg() == HL)))
+      return false;
+    Register Original = Left.getReg();
+    Left.setReg(Right.getReg());
+    Right.setReg(Original);
+    Swap->eraseFromParent();
+    return true;
+  }
+  if (First == Block.begin() || First->getOpcode() != MVIr ||
+      First->getOperand(0).getReg() != H || Second->getOpcode() != MOVrr ||
+      Second->getOperand(0).getReg() != L || Second->getOperand(1).isUndef())
+    return false;
+  auto Byte = std::prev(First);
+  Register Source = Second->getOperand(1).getReg();
+  if ((Source != C && Source != B) || Byte->getOpcode() != MVIr ||
+      Byte->getOperand(0).getReg() != Source || !movableRegisterOp(*Byte))
+    return false;
+  auto Copy = std::next(Swap);
+  for (unsigned Opcode : {LHLD, DAD, SHLD}) {
+    if (Copy == Block.end() || Copy->getOpcode() != Opcode ||
+        !movableRegisterOp(*Copy) || (Opcode == DAD && Copy->getOperand(0).getReg() != DE))
+      return false;
+    ++Copy;
+  }
+  auto &MF = *Block.getParent();
+  if (Copy == Block.end() || !isMovReg(*Copy, A, Source) ||
+      !movableRegisterOp(*Copy) || !MF.getRegInfo().tracksLiveness())
+    return false;
+  LivePhysRegs Live(*MF.getSubtarget().getRegisterInfo());
+  Live.addLiveOuts(Block);
+  for (auto Pos = Block.end(); Pos != std::next(Copy); )
+    Live.stepBackward(*--Pos);
+  if (!Live.available(MF.getRegInfo(), Source))
+    return false;
+  Byte->getOperand(0).setReg(A);
+  First->getOperand(0).setReg(D);
+  Second->getOperand(0).setReg(E);
+  Second->getOperand(1).setReg(A);
+  Copy->eraseFromParent();
+  Swap->eraseFromParent();
+  return true;
+}
+
+static bool foldExchangeRegion(MachineBasicBlock &Block,
+                               MachineBasicBlock::iterator First) {
+  using namespace V6Clang;
+  if (!movableRegisterOp(*First))
+    return false;
+  auto Last = std::next(First);
+  for (unsigned Count = 0; Last != Block.end() && Count <= 16; ++Count, ++Last) {
+    if (!movableRegisterOp(*Last))
+      return false;
+    if (Last->getOpcode() == LXI && Last->getOperand(0).getReg() == BC)
+      continue;
+    if (Last->getOpcode() == XCHG)
+      break;
+    if (Last->getOpcode() != MOVrr && Last->getOpcode() != XRAr)
+      return false;
+  }
+  if (Last == Block.end() || Last->getOpcode() != XCHG || !movableRegisterOp(*Last))
+    return false;
+  auto Exchange = [](Register Reg) -> Register {
+    switch (Reg.id()) {
+    case D: return H;
+    case E: return L;
+    case H: return D;
+    case L: return E;
+    default: return Reg;
+    }
+  };
+  for (auto Pos = std::next(First); Pos != Last; ++Pos)
+    for (auto &Operand : Pos->explicit_operands())
+      if (Operand.isReg())
+        Operand.setReg(Exchange(Operand.getReg()));
+  Last->eraseFromParent();
+  First->eraseFromParent();
+  return true;
+}
+
 static bool foldSavedAdd(MachineBasicBlock &Block,
                          MachineBasicBlock::iterator First) {
   using namespace V6Clang;
@@ -302,6 +403,13 @@ bool V6ClangXchgOpt::runOnMachineFunction(MachineFunction &MF) {
         continue;
       }
       auto J = std::next(I);
+        if (placeReloads(MBB, I) ||
+          (J != E && (J->getOpcode() == V6Clang::MOVrr ||
+                J->getOpcode() == V6Clang::LXI) && foldExchangeRegion(MBB, I))) {
+        I = MBB.begin();
+        FoldedStep = Changed = true;
+        continue;
+      }
       if (J != E && J->getOpcode() == V6Clang::PUSH && foldSavedAdd(MBB, I)) {
         I = MBB.begin();
         FoldedStep = Changed = true;
