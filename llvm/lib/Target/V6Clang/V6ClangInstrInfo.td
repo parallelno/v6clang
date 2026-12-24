@@ -912,7 +912,19 @@ def V6CLANG_DCX16 : V6ClangPseudo<(outs GR16:$dst), (ins GR16:$src, i8imm:$count
   let Constraints = "$dst = $src";
 }
 
+let hasSideEffects = 0 in
+def V6CLANG_PAGE_ADDR : V6ClangPseudo<(outs GR16:$dst), (ins GR8:$lo, imm8:$page),
+    "# PAGE_ADDR $dst, $lo, $page", []>;
+
+let Defs = [FLAGS], hasSideEffects = 0 in
+def V6CLANG_CARRY_MASK : V6ClangPseudo<(outs Acc:$dst),
+    (ins Acc:$lhs, GR8:$rhs, i8imm:$invert, i8imm:$mask),
+    "# CARRY_MASK $dst, $lhs, $rhs, $invert, $mask", []>;
+
 let Defs = [A, FLAGS] in {
+  let hasSideEffects = 0 in
+  def V6CLANG_BYTE_DIFF : V6ClangPseudo<(outs GR16:$dst), (ins Acc:$lhs, GR8:$rhs),
+      "# BYTE_DIFF $dst, $lhs, $rhs", []>;
   def V6CLANG_ADD16 : V6ClangPseudo<(outs GR16:$dst), (ins GR16:$lhs, GR16:$rhs),
       "# ADD16 $dst, $lhs, $rhs",
       [(set i16:$dst, (add i16:$lhs, i16:$rhs))]>;

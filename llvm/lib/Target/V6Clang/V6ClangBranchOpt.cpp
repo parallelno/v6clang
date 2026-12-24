@@ -696,6 +696,76 @@ bool V6ClangBranchOpt::removeDeadBlocks(MachineFunction &MF) {
   return Changed;
 }
 
+// Split only after allocation: two pointers plus BC leave no room for a
+// spilled counter or another loop-carried value. Keep the byte accesses in
+// their original order, including for overlapping forward copies.
+static bool splitCopyCountdown(MachineBasicBlock &Loop) {
+  MachineFunction &MF = *Loop.getParent();
+  auto *Pre = Loop.getPrevNode();
+  auto *Exit = Loop.getNextNode();
+  if (!Pre || !Exit || Loop.pred_size() != 2 || Loop.succ_size() != 2 ||
+      !Pre->isSuccessor(&Loop) || !Loop.isSuccessor(&Loop) ||
+      !Loop.isSuccessor(Exit) || Loop.hasAddressTaken() || Loop.isEHPad() ||
+      Loop.isInlineAsmBrIndirectTarget() || Exit->isLiveIn(V6Clang::A) ||
+      Exit->isLiveIn(V6Clang::FLAGS))
+    return false;
+  for (auto &MI : Pre->terminators())
+    for (auto &Op : MI.operands())
+      if (Op.isMBB() && Op.getMBB() == &Loop)
+        return false;
+
+  SmallVector<MachineInstr *, 8> Ops;
+  for (auto &MI : Loop) {
+    if (MI.isDebugInstr())
+      continue;
+    if (MI.isBundled() || MI.getPreInstrSymbol() || MI.getPostInstrSymbol() ||
+        Ops.size() == 8)
+      return false;
+    Ops.push_back(&MI);
+  }
+  auto reg = [&](unsigned I, unsigned Op) { return Ops[I]->getOperand(Op).getReg(); };
+  if (Ops.size() != 8 ||
+      !((Ops[0]->getOpcode() == V6Clang::LDAX && reg(0, 1) == V6Clang::DE &&
+         Ops[1]->getOpcode() == V6Clang::MOVMr && reg(1, 0) == V6Clang::A) ||
+        (Ops[0]->getOpcode() == V6Clang::MOVrM && reg(0, 0) == V6Clang::A &&
+         Ops[1]->getOpcode() == V6Clang::STAX && reg(1, 1) == V6Clang::DE)) ||
+      Ops[2]->getOpcode() != V6Clang::INX || Ops[3]->getOpcode() != V6Clang::INX ||
+      !((reg(2, 0) == V6Clang::HL && reg(3, 0) == V6Clang::DE) ||
+        (reg(2, 0) == V6Clang::DE && reg(3, 0) == V6Clang::HL)) ||
+      Ops[4]->getOpcode() != V6Clang::DCX || reg(4, 0) != V6Clang::BC ||
+      Ops[5]->getOpcode() != V6Clang::MOVrr || reg(5, 0) != V6Clang::A ||
+      reg(5, 1) != V6Clang::B || Ops[6]->getOpcode() != V6Clang::ORAr ||
+      reg(6, 2) != V6Clang::C || Ops[7]->getOpcode() != V6Clang::JNZ ||
+      !Ops[7]->getOperand(0).isMBB() || Ops[7]->getOperand(0).getMBB() != &Loop)
+    return false;
+
+  const auto &TII = *MF.getSubtarget().getInstrInfo();
+  DebugLoc DL = Ops[4]->getDebugLoc();
+  auto *Init = MF.CreateMachineBasicBlock();
+  auto *High = MF.CreateMachineBasicBlock();
+  MF.insert(Loop.getIterator(), Init);
+  MF.insert(Exit->getIterator(), High);
+  Pre->replaceSuccessor(&Loop, Init);
+  Init->addSuccessor(&Loop);
+  Loop.replaceSuccessor(Exit, High);
+  High->addSuccessor(&Loop);
+  High->addSuccessor(Exit);
+  for (auto R : {V6Clang::HL, V6Clang::DE, V6Clang::BC}) {
+    Init->addLiveIn(R);
+    High->addLiveIn(R);
+  }
+  // B = high(n - 1) + 1, C = low(n). Zero in either byte means 256.
+  BuildMI(Init, DL, TII.get(V6Clang::DCX), V6Clang::BC).addReg(V6Clang::BC);
+  BuildMI(Init, DL, TII.get(V6Clang::INRr), V6Clang::B).addReg(V6Clang::B);
+  BuildMI(Init, DL, TII.get(V6Clang::INRr), V6Clang::C).addReg(V6Clang::C);
+  BuildMI(Loop, *Ops[4], DL, TII.get(V6Clang::DCRr), V6Clang::C).addReg(V6Clang::C);
+  for (unsigned I = 4; I < 7; ++I)
+    Ops[I]->eraseFromParent();
+  BuildMI(High, DL, TII.get(V6Clang::DCRr), V6Clang::B).addReg(V6Clang::B);
+  BuildMI(High, DL, TII.get(V6Clang::JNZ)).addMBB(&Loop);
+  return true;
+}
+
 bool V6ClangBranchOpt::runOnMachineFunction(MachineFunction &MF) {
   if (DisableBranchOpt)
     return false;
@@ -709,6 +779,9 @@ bool V6ClangBranchOpt::runOnMachineFunction(MachineFunction &MF) {
   Changed |= removeRedundantJMP(MF);
   Changed |= foldConditionalReturns(MF);
   Changed |= removeDeadBlocks(MF);
+  if (!MF.getFunction().hasOptSize() && !MF.getFunction().hasOptNone())
+    for (auto &MBB : MF)
+      Changed |= splitCopyCountdown(MBB);
   return Changed;
 }
 

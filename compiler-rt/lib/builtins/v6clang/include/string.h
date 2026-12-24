@@ -20,12 +20,11 @@
  *   strcmp(a, b)           : HL=a,    DE=b                -> HL=int
  *   strcpy(dst, src)       : HL=dst,  DE=src              -> HL=dst
  *
- * Each routine is `naked`, so the body emits its own `RET`. Routines
+ * The naked routines emit their own `RET`. Routines
  * use numeric labels (`1:`, `2:`, ...) so multiple per-TU copies do
  * not collide; numeric labels are scoped to each inline-asm region.
  *
- * Routine bodies for memcpy/memset/memmove are direct ports of the
- * old (unbuilt) `compiler-rt/lib/builtins/v6clang/memory.s`. strlen,
+ * memcpy counts the low-byte remainder first, then full pages. strlen,
  * strcmp, strcpy are new in O80.
  *
  * See design/plan_O80_string_header.md for the design rationale.
@@ -57,23 +56,26 @@ V6CLANG_NOINLINE_ASM void *memcpy(void *dst, const void *src, uint16_t n)
 
     __asm__ volatile (
         "PUSH H              \n\t"   /* save dst for return value */
-        "1:                  \n\t"
-        "MOV  A, B           \n\t"
+        "INR  B              \n\t"   /* include first partial group */
+        "XRA  A              \n\t"
         "ORA  C              \n\t"
-        "JZ   2f             \n\t"   /* n == 0? done */
+        "JZ   2f             \n\t"   /* skip empty remainder, including n == 0 */
+        "1:                  \n\t"
         "LDAX D              \n\t"   /* A = *src */
         "MOV  M, A           \n\t"   /* *dst = A */
         "INX  H              \n\t"
         "INX  D              \n\t"
-        "DCX  B              \n\t"
-        "JMP  1b             \n"
+        "DCR  C              \n\t"
+        "JNZ  1b             \n"
         "2:                  \n\t"
+        "DCR  B              \n\t"
+        "JNZ  1b             \n\t"
         "POP  H              \n\t"   /* HL = original dst (return value) */
-        "RET                 \n\t"
-        : /* no outputs */
-        : "r"(dst_reg), "r"(src_reg), "r"(n_reg) /* input constraints */
-        : "A", "FLAGS" /* clobbers */
+        : "+r"(dst_reg), "+r"(src_reg), "+r"(n_reg)
+        :
+        : "A", "FLAGS", "memory"
     );
+    return (void *)dst_reg;
 }
 
 /* ------------------------------------------------------------------

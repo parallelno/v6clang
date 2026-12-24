@@ -10,17 +10,20 @@
 ; --- memcpy inlined ---
 memcpy:
     PUSH H
-_memcpy_loop:
-    MOV A, B
+    INR B
+    XRA A
     ORA C
-    JZ _memcpy_done
+    JZ _memcpy_group
+_memcpy_loop:
     LDAX D
     MOV M, A
     INX H
     INX D
-    DCX B
-    JMP _memcpy_loop
-_memcpy_done:
+    DCR C
+    JNZ _memcpy_loop
+_memcpy_group:
+    DCR B
+    JNZ _memcpy_loop
     POP H
     RET
 

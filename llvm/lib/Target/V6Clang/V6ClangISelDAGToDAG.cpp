@@ -8,6 +8,7 @@
 
 #include "V6Clang.h"
 #include "V6ClangISelLowering.h"
+#include "V6ClangInstrInfo.h"
 #include "V6ClangSubtarget.h"
 #include "V6ClangTargetMachine.h"
 #include "MCTargetDesc/V6ClangMCTargetDesc.h"
@@ -38,6 +39,12 @@ public:
 };
 
 char V6ClangDAGToDAGISel::ID = 0;
+
+static SDValue getZeroExtendedByte(SDValue V) {
+  if (V.getOpcode() == ISD::BUILD_PAIR && isNullConstant(V.getOperand(1)))
+    return V.getOperand(0);
+  return SDValue();
+}
 
 void V6ClangDAGToDAGISel::Select(SDNode *N) {
   // If already selected, do nothing.
@@ -258,6 +265,69 @@ void V6ClangDAGToDAGISel::Select(SDNode *N) {
     SDVTList VTs = CurDAG->getVTList(MVT::Other);
     SDNode *BrCC = CurDAG->getMachineNode(Opc, DL, VTs, Ops);
     ReplaceNode(N, BrCC);
+    return;
+  }
+
+  case ISD::SUB: {
+    if (N->getValueType(0) != MVT::i16)
+      break;
+    SDValue X = getZeroExtendedByte(N->getOperand(0));
+    SDValue Y = getZeroExtendedByte(N->getOperand(1));
+    if (!X || !Y)
+      break;
+    ReplaceNode(N, CurDAG->getMachineNode(V6Clang::V6CLANG_BYTE_DIFF, DL,
+                                          MVT::i16, X, Y));
+    return;
+  }
+
+  case V6ClangISD::SELECT_CC: {
+    SDValue Flags = N->getOperand(3);
+    bool TrueZero = isNullConstant(N->getOperand(0));
+    auto *K = dyn_cast<ConstantSDNode>(N->getOperand(TrueZero ? 1 : 0));
+    auto CC = N->getConstantOperandVal(2);
+    if (N->getValueType(0) != MVT::i8 || !K ||
+        (!TrueZero && !isNullConstant(N->getOperand(1))) ||
+        (CC != V6ClangCC::COND_C && CC != V6ClangCC::COND_NC) ||
+        Flags.getOpcode() != V6ClangISD::CMP ||
+        Flags.getOperand(0).getValueType() != MVT::i8)
+      break;
+    bool Invert = (CC == V6ClangCC::COND_NC) != TrueZero;
+    SDValue Ops[] = {Flags.getOperand(0), Flags.getOperand(1),
+                     CurDAG->getTargetConstant(Invert, DL, MVT::i8),
+                     CurDAG->getTargetConstant(K->getZExtValue(), DL, MVT::i8)};
+    ReplaceNode(N, CurDAG->getMachineNode(V6Clang::V6CLANG_CARRY_MASK, DL,
+                                          MVT::i8, Ops));
+    return;
+  }
+
+  case ISD::ADD:
+  case ISD::OR:
+  case V6ClangISD::DAD: {
+    if (N->getValueType(0) != MVT::i16)
+      break;
+    SDValue Base = N->getOperand(0), Index = N->getOperand(1);
+    if (!getZeroExtendedByte(Index))
+      std::swap(Base, Index);
+    SDValue Lo = getZeroExtendedByte(Index);
+    if (!Lo)
+      break;
+    SDValue Page;
+    if (auto *C = dyn_cast<ConstantSDNode>(Base)) {
+      if (C->getZExtValue() & 255)
+        break;
+      Page = CurDAG->getTargetConstant(C->getZExtValue() >> 8, DL, MVT::i8);
+    } else if (Base.getOpcode() == V6ClangISD::Wrapper) {
+      auto *GA = dyn_cast<GlobalAddressSDNode>(Base.getOperand(0));
+      if (!GA || GA->getOffset() != 0 || GA->getTargetFlags() ||
+          GA->getGlobal()->getPointerAlignment(CurDAG->getDataLayout()) < Align(256))
+        break;
+      Page = CurDAG->getTargetGlobalAddress(GA->getGlobal(), DL, MVT::i8, 0,
+                                            V6ClangII::MO_HI8);
+    } else {
+      break;
+    }
+    ReplaceNode(N, CurDAG->getMachineNode(V6Clang::V6CLANG_PAGE_ADDR, DL,
+                                          MVT::i16, Lo, Page));
     return;
   }
 

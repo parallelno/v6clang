@@ -28,7 +28,7 @@ All compilers produced the same checksum byte per program (`bsort`=0x98, `sieve`
 | Benchmark | Cycles | Description |
 |---|---:|---|
 | bench_divhi3 | 2,741,688 | Benchmark: 1000 divisions using __divhi3 |
-| bench_memcpy64 | 5,144 | Benchmark: memcpy 64-byte block |
+| bench_memcpy64 | 3,632 | Benchmark: memcpy 64-byte block |
 | bench_memset256 | 15,640 | Benchmark: memset 256-byte block |
 | bench_mulhi3 | 985,688 | Benchmark: 1000 multiplications using __mulhi3 |
 
@@ -64,8 +64,15 @@ Subtracted `k_none` image sizes: V6CLANG -O2: 35 B, x80cc -O2: 252 B, x80cc -O3:
 | k_structs | 418 B / 71,020 | 339 B / 104,232 | 366 B / 89,052 | 0.80x | `0xE82A` |
 | k_longs | 221 B / 60,200 | 233 B / 63,356 | 254 B / 63,328 | 0.95x | `0x6353` |
 | k_pressure | 379 B / 46,540 | 371 B / 48,032 | 371 B / 48,032 | 0.97x | `0x20C7` |
+| k_page_lookup | 47 B / 22,844 | 51 B / 29,896 | 69 B / 28,552 | 0.80x | `0x61E0` |
+| k_plane_write | 143 B / 53,848 | 90 B / 28,508 | 109 B / 27,868 | 1.93x | `0x5F80` |
+| k_copy_dynamic | 117 B / 101,064 | 116 B / 81,612 | 116 B / 81,612 | 1.24x | `0x7F87` |
+| k_delta8 | 66 B / 47,936 | 60 B / 64,928 | 60 B / 63,136 | 0.76x | `0x009B` |
+| k_carry_mask | 72 B / 54,860 | 58 B / 61,084 | 58 B / 59,292 | 0.93x | `0x205B` |
+| k_bitreader | 142 B / 206,952 | 90 B / 103,964 | 90 B / 102,172 | 2.03x | `0x159E` |
+| k_state_dispatch | 200 B / 60,184 | 171 B / 69,020 | 171 B / 67,228 | 0.90x | `0x0766` |
 
-**Geometric mean V6CLANG -O2 / x80cc -O3: 0.862x** across 13 kernels timed on both compilers (excluding compile-time-folded results).
+**Geometric mean V6CLANG -O2 / x80cc -O3: 0.949x** across 20 kernels timed on both compilers (excluding compile-time-folded results).
 
 ## Decompression workloads
 
@@ -79,7 +86,7 @@ Full ROM includes packed data. Executable code includes startup and linked routi
 |---|---|---:|---:|---:|---|
 | LZ4 RAM-disk unpacker | V6CLANG | 36,025 B | 631 B | 7,119,936 | PASS |
 | LZ4 RAM-disk unpacker | x80cc | 35,981 B | 585 B | 7,415,772 | PASS |
-| Fixed-point JPEG renderer | V6CLANG | 4,726 B | 3,082 B | 75,461,396 | PASS |
+| Fixed-point JPEG renderer | V6CLANG | 4,711 B | 3,067 B | 75,441,724 | PASS |
 | Fixed-point JPEG renderer | x80cc | 5,346 B | 3,700 B | 91,712,924 | PASS |
 
 ## Reproducing

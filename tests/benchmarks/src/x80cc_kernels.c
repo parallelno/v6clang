@@ -357,6 +357,111 @@ int k_pressure(void) {
     return (int)(a ^ b ^ c ^ d ^ e ^ f ^ g ^ h);
 }
 
+/* Fixed RAM addresses give both compilers the same page and plane layout. */
+int k_page_lookup(void) {
+    unsigned char *page = (unsigned char *)0x7B00;
+    unsigned char index = input;
+    for (unsigned i = 0; i < 256; ++i)
+        page[i] = (unsigned char)(i * 5 + 3);
+    unsigned sum = 0;
+    for (unsigned i = 0; i < 192; ++i) {
+        index = page[index];
+        sum += index;
+    }
+    return (int)sum;
+}
+
+int k_plane_write(void) {
+    volatile unsigned char *p = (volatile unsigned char *)0x8000;
+    unsigned char v = input;
+    for (unsigned char i = 0; i < 64; ++i, ++p) {
+        p[0] = v;
+        p[0x2000] = v;
+        p[0x4000] = v;
+        p[0x6000] = v;
+        v += 3;
+    }
+    unsigned sum = 0;
+    for (unsigned char i = 0; i < 64; ++i) {
+        --p;
+        sum += p[0] + p[0x2000] + p[0x4000] + p[0x6000];
+    }
+    return (int)sum;
+}
+
+static unsigned char copy_dst[512];
+
+int k_copy_dynamic(void) {
+    unsigned n = 256u + input;
+    unsigned char *src = flags, *dst = copy_dst;
+    for (unsigned i = 0; i < n; ++i)
+        flags[i] = (unsigned char)(i + 7);
+    unsigned remaining = n;
+    while (remaining--)
+        *dst++ = *src++;
+    unsigned sum = 0;
+    for (unsigned i = 0; i < n; ++i)
+        sum += copy_dst[i];
+    return (int)sum;
+}
+
+int k_delta8(void) {
+    fill_buf();
+    unsigned sum = 0;
+    unsigned char prev = input;
+    for (unsigned char i = 0; i < 192; ++i) {
+        unsigned char x = buf[i];
+        sum ^= (unsigned)x - prev;
+        prev = x;
+    }
+    return (int)sum;
+}
+
+int k_carry_mask(void) {
+    fill_buf();
+    for (unsigned char i = 0; i < 192; ++i)
+        buf[i] = (unsigned char)-(buf[i] < i);
+    unsigned sum = 0;
+    for (unsigned char i = 0; i < 192; ++i)
+        sum += buf[i] & (unsigned char)(i + 13);
+    return (int)sum;
+}
+
+int k_bitreader(void) {
+    fill_buf();
+    unsigned char bits = 0x80, pos = 0;
+    unsigned sum = 0;
+    for (unsigned i = 0; i < 512; ++i) {
+        unsigned char bit = bits >> 7;
+        bits <<= 1;
+        if (!bits) {
+            unsigned char next = buf[pos++];
+            bit = next >> 7;
+            bits = (unsigned char)((next << 1) | 1);
+        }
+        if (bit) sum += i;
+    }
+    return (int)sum;
+}
+
+int k_state_dispatch(void) {
+    fill_buf();
+    unsigned state = input;
+    for (unsigned char i = 0; i < 192; ++i) {
+        switch (buf[i] & 7) {
+        case 0: state += i; break;
+        case 1: state ^= 0xA55Au; break;
+        case 2: state += 37; break;
+        case 3: state >>= 1; break;
+        case 4: state -= i; break;
+        case 5: state ^= i; break;
+        case 6: state <<= 1; break;
+        default: ++state; break;
+        }
+    }
+    return (int)state;
+}
+
 int k_none(void) { return 0; }
 
 int main(int argc, char **argv) {

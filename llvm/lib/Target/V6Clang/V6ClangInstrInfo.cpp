@@ -952,6 +952,49 @@ bool V6ClangInstrInfo::expandPostRAPseudo(MachineInstr &MI) const {
     return true;
   }
 
+  case V6Clang::V6CLANG_PAGE_ADDR: {
+    Register Dst = MI.getOperand(0).getReg();
+    Register Lo = MI.getOperand(1).getReg();
+    MCRegister DstLo = RI.getSubReg(Dst, V6Clang::sub_lo);
+    if (Lo != DstLo)
+      BuildMI(MBB, MI, DL, get(V6Clang::MOVrr), DstLo).addReg(Lo);
+    BuildMI(MBB, MI, DL, get(V6Clang::MVIr), RI.getSubReg(Dst, V6Clang::sub_hi))
+        .add(MI.getOperand(2));
+    MI.eraseFromParent();
+    return true;
+  }
+
+  case V6Clang::V6CLANG_BYTE_DIFF:
+  case V6Clang::V6CLANG_CARRY_MASK: {
+    bool Diff = MI.getOpcode() == V6Clang::V6CLANG_BYTE_DIFF;
+    Register Dst = MI.getOperand(0).getReg();
+    Register RHS = MI.getOperand(2).getReg();
+    if (Diff) {
+      BuildMI(MBB, MI, DL, get(V6Clang::SUBr), V6Clang::A)
+          .addReg(V6Clang::A).addReg(RHS);
+      BuildMI(MBB, MI, DL, get(V6Clang::MOVrr), RI.getSubReg(Dst, V6Clang::sub_lo))
+          .addReg(V6Clang::A);
+    } else {
+      BuildMI(MBB, MI, DL, get(V6Clang::CMPr)).addReg(V6Clang::A).addReg(RHS);
+    }
+    // MOV preserves the borrow; A - A - CY produces the full byte mask.
+    BuildMI(MBB, MI, DL, get(V6Clang::SBBr), V6Clang::A)
+        .addReg(V6Clang::A).addReg(V6Clang::A);
+    if (Diff) {
+      BuildMI(MBB, MI, DL, get(V6Clang::MOVrr), RI.getSubReg(Dst, V6Clang::sub_hi))
+          .addReg(V6Clang::A);
+    } else {
+      if (MI.getOperand(3).getImm())
+        BuildMI(MBB, MI, DL, get(V6Clang::CMA), V6Clang::A).addReg(V6Clang::A);
+      int64_t Mask = MI.getOperand(4).getImm() & 255;
+      if (Mask != 255)
+        BuildMI(MBB, MI, DL, get(V6Clang::ANI), V6Clang::A)
+            .addReg(V6Clang::A).addImm(Mask);
+    }
+    MI.eraseFromParent();
+    return true;
+  }
+
   case V6Clang::V6CLANG_SEXT: {
     // Sign-extend i8 to i16 via RLC + SBB.
     // RLC rotates A left: bit 7 → carry.

@@ -164,6 +164,14 @@ For most code, leave the defaults alone.
 
 ### Loop addresses and byte arithmetic
 
+When a byte index is added to a 256-byte-aligned global or an absolute
+page address, instruction selection builds the pointer directly from the
+index and the page's high byte. The linker resolves `>(symbol)` for globals.
+Subtracting two zero-extended bytes uses the borrow from `SUB` to form
+the high result byte with `SBB A`. Unsigned byte comparisons selecting
+between zero and a byte constant can likewise use `CMP` and `SBB A`,
+optionally complementing and masking the result instead of branching.
+
 `V6ClangLoopPointerInduction` looks for a pointer-width counter, skipping
 byte recurrences that LLVM may place first. For byte arrays it can replace
 base-plus-index addressing with a running pointer. Identical byte addresses
@@ -177,6 +185,12 @@ use an independent byte countdown for 256 trips. For single-pointer loops
 counting down from a runtime word, the low byte counts iterations and the
 high byte counts groups, including the first partial group. The original
 entry guard still decides whether to run the loop.
+
+For forward byte copies with two pointers, the branch pass waits until
+register allocation to check that HL and DE advance without spills and
+BC counts down. Speed builds initialize B to `high(n - 1) + 1` and C to
+`low(n)`, both modulo 256. Only when C reaches zero does B decrement.
+The original load/store order is retained even for overlapping ranges.
 
 Pointer induction accepts nonzero starts and loop-invariant variable
 strides. For a variable stride it requires a single original recurrence,

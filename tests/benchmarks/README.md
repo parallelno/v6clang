@@ -88,11 +88,15 @@ Prerequisites:
 
 ### x80cc comparison kernels
 
-The same command runs 18 non-recursive kernels from the
+The same command runs 25 non-recursive kernels from the
 [bundled CC0 comparison fixture](src/x80cc_kernels.c). This includes
 `k_strings`, `k_structs`, and `k_longs`, which read volatile input so
 their work cannot be folded away, and `k_pressure`, which keeps eight
 words live across a loop. The original kernels remain for comparison.
+Seven local kernels exercise aligned RAM indexing (`k_page_lookup`), four
+screen planes (`k_plane_write`), a runtime-length byte copy (`k_copy_dynamic`),
+widening subtraction (`k_delta8`), comparison masks (`k_carry_mask`),
+sentinel-based bit reading (`k_bitreader`) and a switch (`k_state_dispatch`).
 To test a different revision that defines the same kernels, set `X80CC_BENCH`
 to the directory containing its `kernels.c`. The runner removes only
 `fib` and `k_fib` from the V6CLANG copy.
@@ -102,7 +106,7 @@ under `tests/benchmarks/build/x80cc` so that `x80cc-*/bin/x80cc.exe` is discover
 `X80CC` to the executable directly. Put `sjasmplus.exe` alongside `x80cc.exe`
 or on `PATH` for the test target. Without x80cc, V6CLANG still runs against
 the reference checksums. V6CLANG uses `-O2`; x80cc uses `-O2` and `-O3`
-with `--target=test`. All 18 kernels
+with `--target=test`. All 25 kernels
 must halt with their expected 16-bit checksum in HL. For timing, the
 runner subtracts each ROM's startup and shutdown cycles measured with
 `main` replaced by a return instruction, then subtracts the corrected
