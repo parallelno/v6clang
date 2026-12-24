@@ -38,6 +38,7 @@
 #include "MCTargetDesc/V6ClangMCTargetDesc.h"
 #include "llvm/ADT/DenseMap.h"
 #include "llvm/ADT/SmallSet.h"
+#include "llvm/CodeGen/LivePhysRegs.h"
 #include "llvm/CodeGen/MachineFunctionPass.h"
 #include "llvm/CodeGen/MachineInstrBuilder.h"
 #include "llvm/CodeGen/TargetInstrInfo.h"
@@ -255,6 +256,123 @@ private:
 } // end anonymous namespace
 
 char V6ClangRedundantFlagElim::ID = 0;
+static RegisterPass<V6ClangRedundantFlagElim> FlagPass(
+  DEBUG_TYPE, "V6CLANG Redundant Flag-Setting Elimination", false, false);
+
+static bool reuseIncomingCarry(MachineBasicBlock &Join, const TargetInstrInfo &TII,
+                               const TargetRegisterInfo &TRI) {
+  auto Jump = Join.getFirstTerminator();
+  if (!Join.getParent()->getRegInfo().tracksLiveness() ||
+      Join.pred_size() != 2 || Jump == Join.end() || std::next(Jump) != Join.end() ||
+      (Jump->getOpcode() != V6Clang::JNZ && Jump->getOpcode() != V6Clang::JZ) ||
+      std::distance(Join.begin(), Jump) < 2 || Join.isLiveIn(V6Clang::FLAGS))
+    return false;
+  auto Plain = [](const MachineInstr &MI) {
+    return !MI.isBundled() && !MI.getPreInstrSymbol() && !MI.getPostInstrSymbol();
+  };
+  auto Move = [](const MachineInstr &MI, Register Dst, Register Src) {
+    return MI.getOpcode() == V6Clang::MOVrr && MI.getOperand(0).getReg() == Dst &&
+           MI.getOperand(1).getReg() == Src;
+  };
+  auto Read = Join.begin();
+  auto Test = std::next(Read);
+  if (Read->getOpcode() != V6Clang::MOVrr || Read->getOperand(0).getReg() != V6Clang::A ||
+      Test->getOpcode() != V6Clang::ORAr || Test->getOperand(2).getReg() != V6Clang::A ||
+      !Plain(*Read) || !Plain(*Test) || !Plain(*Jump))
+    return false;
+  Register Bit = Read->getOperand(1).getReg();
+  if (Bit == V6Clang::A || !Join.isLiveIn(Bit) ||
+      llvm::any_of(Join.liveins(), [&](const auto &Live) {
+        return Live.PhysReg != Bit && TRI.regsOverlap(Bit, Live.PhysReg);
+      }))
+    return false;
+  bool Overwritten = false;
+  for (auto Pos = std::next(Test); Pos != Jump; ++Pos) {
+    if (Pos->getOpcode() != V6Clang::MOVrr || !Plain(*Pos) ||
+        Pos->readsRegister(V6Clang::A, &TRI) || Pos->readsRegister(Bit, &TRI))
+      return false;
+    Overwritten |= Pos->definesRegister(Bit, &TRI);
+  }
+  if (!Overwritten || llvm::any_of(Join.successors(), [&](MachineBasicBlock *Succ) {
+        return llvm::any_of(Succ->liveins(), [&](const auto &Live) {
+          return TRI.regsOverlap(V6Clang::PSW, Live.PhysReg);
+        });
+      }))
+    return false;
+
+  SmallVector<MachineInstr *, 8> Remove;
+  MachineInstr *Marker = nullptr;
+  MachineInstr *Shift = nullptr;
+  for (MachineBasicBlock *Pred : Join.predecessors()) {
+    auto End = Pred->getFirstTerminator();
+    bool Conditional = Pred->succ_size() == 2;
+    if (Conditional) {
+      if (Shift || End == Pred->end() ||
+          (End->getOpcode() != V6Clang::JZ && End->getOpcode() != V6Clang::JNZ) ||
+          std::next(End) != Pred->end())
+        return false;
+      for (auto *Other : Pred->successors())
+        if (Other != &Join && (Other->isLiveIn(V6Clang::FLAGS) ||
+            llvm::any_of(Other->liveins(), [&](const auto &Live) {
+              return TRI.regsOverlap(Bit, Live.PhysReg);
+            })))
+          return false;
+    } else if (Marker || Pred->succ_size() != 1 || End != Pred->end()) {
+      return false;
+    }
+    if (std::distance(Pred->begin(), End) < (Conditional ? 7 : 8))
+      return false;
+    auto Start = std::prev(End, Conditional ? 7 : 8);
+    auto Extract = Conditional ? Start : std::next(Start, 4);
+    auto Add = std::next(Start, Conditional ? 5 : 1);
+    auto Save = Conditional ? std::prev(End) : std::next(Start, 3);
+    if (Extract->getOpcode() != V6Clang::MOVrr || Add->getOpcode() != V6Clang::ADDr ||
+        Add->getOperand(2).getReg() != V6Clang::A ||
+        !std::all_of(Start, End, Plain))
+      return false;
+    Register Input = Extract->getOperand(1).getReg();
+    if (Save->getOpcode() != V6Clang::STA &&
+        (Save->getOpcode() != V6Clang::MOVrr || Save->getOperand(1).getReg() != V6Clang::A ||
+         Save->getOperand(0).getReg() == Bit || (!Conditional && Save->getOperand(0).getReg() == Input)))
+      return false;
+    auto Mask = std::next(Extract, 2);
+    if (Input == Bit || Input == V6Clang::A || !Move(*Extract, V6Clang::A, Input) ||
+        std::next(Extract)->getOpcode() != V6Clang::RLC || Mask->getOpcode() != V6Clang::ANI ||
+        Mask->getOperand(2).getTargetFlags() || Mask->getOperand(2).getImm() != 1 ||
+        !Move(*std::next(Mask), Bit, V6Clang::A))
+      return false;
+    if (Conditional) {
+      if (!Move(*std::prev(Add), V6Clang::A, Input))
+        return false;
+      Shift = &*Add;
+    } else {
+      Marker = &*std::next(Add);
+      if (!Move(*Start, Input, V6Clang::A) || Marker->getOpcode() != V6Clang::ORI ||
+          Marker->getOperand(2).getTargetFlags() || Marker->getOperand(2).getImm() != 1)
+        return false;
+    }
+    for (unsigned Count = 0; Count < 4; ++Count)
+      Remove.push_back(&*Extract++);
+  }
+  if (!Marker || !Shift)
+    return false;
+  BuildMI(*Marker->getParent(), *Marker, Marker->getDebugLoc(), TII.get(V6Clang::INRr), V6Clang::A)
+      .addReg(V6Clang::A).addReg(V6Clang::FLAGS, RegState::Implicit);
+  Marker->eraseFromParent();
+  for (auto *MI : Remove)
+    MI->eraseFromParent();
+  Read->eraseFromParent();
+  Test->eraseFromParent();
+  Jump->setDesc(TII.get(Jump->getOpcode() == V6Clang::JNZ ? V6Clang::JC : V6Clang::JNC));
+  Join.removeLiveIn(Bit);
+  Join.removeLiveIn(V6Clang::A);
+  Join.addLiveIn(V6Clang::FLAGS);
+  Join.sortUniqueLiveIns();
+  recomputeLivenessFlags(Join);
+  for (auto *Pred : Join.predecessors())
+    recomputeLivenessFlags(*Pred);
+  return true;
+}
 
 bool V6ClangRedundantFlagElim::runOnMachineFunction(MachineFunction &MF) {
   if (DisableRedundantFlagElim)
@@ -267,6 +385,7 @@ bool V6ClangRedundantFlagElim::runOnMachineFunction(MachineFunction &MF) {
     // restoring the sign flags with INR/DCR on a saved copy.
     const auto *TII = MF.getSubtarget().getInstrInfo();
     const auto *TRI = MF.getSubtarget().getRegisterInfo();
+    Changed |= reuseIncomingCarry(MBB, *TII, *TRI);
     auto Jump = MBB.getFirstTerminator();
     if (Jump != MBB.end() &&
         (Jump->getOpcode() == V6Clang::JP || Jump->getOpcode() == V6Clang::JM) &&

@@ -382,6 +382,101 @@ static bool advanceWordUpdates(MachineBasicBlock &MBB, const TargetInstrInfo &TI
   return Changed;
 }
 
+static bool planPageReduction(MachineBasicBlock &MBB, MachineRegisterInfo &MRI,
+                              const TargetInstrInfo &TII) {
+  if (!MRI.isSSA() || !MBB.isSuccessor(&MBB))
+    return false;
+  auto Def = [&](Register Reg) -> MachineInstr * {
+    return Reg.isVirtual() ? MRI.getVRegDef(Reg) : nullptr;
+  };
+  for (auto &Phi : MBB.phis()) {
+    if (Phi.getNumOperands() != 5 || MRI.getRegClass(Phi.getOperand(0).getReg()) !=
+                                         &V6Clang::GR16RegClass)
+      continue;
+    unsigned Edge = Phi.getOperand(2).getMBB() == &MBB ? 1 : 3;
+    if (Phi.getOperand(Edge + 1).getMBB() != &MBB)
+      continue;
+    Register Sum = Phi.getOperand(Edge).getReg();
+    SmallVector<MachineInstr *, 8> Pairs;
+    unsigned Pages = 0;
+    while (Sum != Phi.getOperand(0).getReg()) {
+      auto *Add = Def(Sum);
+      if (!Add || Add->getParent() != &MBB || Add->getOpcode() != V6Clang::V6CLANG_ADD16 ||
+          MRI.getRegClass(Sum) != &V6Clang::GR16RegClass ||
+          (!Pairs.empty() && !MRI.hasOneNonDBGUse(Sum)))
+        break;
+      auto *Pair = Def(Add->getOperand(2).getReg());
+      if (!Pair || Pair->getOpcode() != V6Clang::V6CLANG_BUILD_PAIR ||
+          Pair->getParent() != &MBB || Pair->getOperand(2).getSubReg())
+        break;
+      auto *Zero = Def(Pair->getOperand(2).getReg());
+      if (!Zero || Zero->getOpcode() != V6Clang::MVIr || !Zero->getOperand(1).isImm() ||
+          Zero->getOperand(1).getImm() || Zero->getOperand(1).getTargetFlags())
+        break;
+      auto *Load = Def(Pair->getOperand(1).getReg());
+        if (!Load || Load->getOpcode() != V6Clang::V6CLANG_LOAD8_P || Load->getParent() != &MBB ||
+          !MRI.hasOneNonDBGUse(Load->getOperand(0).getReg()) ||
+          !MRI.hasOneNonDBGUse(Pair->getOperand(0).getReg()))
+        break;
+      auto *Address = Def(Load->getOperand(1).getReg());
+      Pages += Address && Address->getOpcode() == V6Clang::V6CLANG_PAGE_ADDR;
+      Pairs.push_back(Pair);
+      Sum = Add->getOperand(1).getReg();
+    }
+    if (Sum != Phi.getOperand(0).getReg() || Pages < 2 || !MRI.hasOneNonDBGUse(Sum))
+      continue;
+    for (auto *Pair : Pairs) {
+      BuildMI(MBB, *Pair, Pair->getDebugLoc(), TII.get(V6Clang::V6CLANG_PAGE_ADDR))
+          .add(Pair->getOperand(0)).add(Pair->getOperand(1)).addImm(0);
+      Pair->eraseFromParent();
+    }
+    return true;
+  }
+  return false;
+}
+
+static bool reuseDoubleZero(MachineBasicBlock &MBB, MachineRegisterInfo &MRI) {
+  auto Branch = MBB.getFirstTerminator();
+  if (!MRI.isSSA() || Branch == MBB.end() ||
+      Branch->getOpcode() != V6Clang::V6CLANG_BRCOND ||
+      (Branch->getOperand(1).getImm() != V6ClangCC::COND_Z &&
+       Branch->getOperand(1).getImm() != V6ClangCC::COND_NZ))
+    return false;
+  auto Pos = Branch;
+  while (Pos != MBB.begin() && std::prev(Pos)->isCopy()) {
+    --Pos;
+    if (Pos->getNumOperands() != 2 || !Pos->getOperand(0).getReg().isVirtual() ||
+        !Pos->getOperand(1).getReg().isVirtual())
+      return false;
+  }
+  for (auto Tail = std::next(Branch); Tail != MBB.end(); ++Tail)
+    if (!Tail->isDebugInstr() && Tail->getOpcode() != V6Clang::JMP)
+      return false;
+  if (std::distance(MBB.begin(), Pos) < 2 ||
+      llvm::any_of(MBB.successors(), [](const MachineBasicBlock *Succ) {
+        return Succ->isLiveIn(V6Clang::FLAGS);
+      }))
+    return false;
+  auto Mask = std::prev(Pos);
+  auto Double = std::prev(Mask);
+  if (Mask->getOpcode() != V6Clang::ANI || Mask->isBundled() ||
+      Mask->getPreInstrSymbol() || Mask->getPostInstrSymbol() ||
+      Mask->getOperand(2).getTargetFlags() || Mask->getOperand(2).getImm() != 127 ||
+      !Mask->getOperand(0).getReg().isVirtual() ||
+      !MRI.use_nodbg_empty(Mask->getOperand(0).getReg()) ||
+      Double->getOpcode() != V6Clang::ADDr ||
+      !Double->registerDefIsDead(V6Clang::FLAGS) ||
+      Double->getOperand(1).getReg() != Double->getOperand(2).getReg() ||
+      Mask->getOperand(1).getReg() != Double->getOperand(2).getReg() ||
+      !Double->getOperand(2).getReg().isVirtual() || Double->getOperand(2).getSubReg() ||
+      Double->getOperand(1).getSubReg() || Mask->getOperand(1).getSubReg())
+    return false;
+  Double->clearRegisterDeads(V6Clang::FLAGS);
+  MRI.markUsesInDebugValueAsUndef(Mask->getOperand(0).getReg());
+  Mask->eraseFromParent();
+  return true;
+}
+
 bool V6ClangAccumulatorPlanning::runOnMachineFunction(MachineFunction &MF) {
   if (DisableAccPlanning)
     return false;
@@ -391,6 +486,8 @@ bool V6ClangAccumulatorPlanning::runOnMachineFunction(MachineFunction &MF) {
   for (MachineBasicBlock &MBB : MF) {
     Changed |= streamRecordStores(MBB, TII);
     Changed |= advanceWordUpdates(MBB, TII);
+    Changed |= reuseDoubleZero(MBB, MF.getRegInfo());
+    Changed |= planPageReduction(MBB, MF.getRegInfo(), TII);
     // A sentinel byte dies in the zero test. Keeping it in A avoids
     // saving a live-through accumulator on each trip around the scan.
     auto &MRI = MF.getRegInfo();
