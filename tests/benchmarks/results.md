@@ -52,7 +52,7 @@ Subtracted `k_none` image sizes: V6CLANG -O2: 35 B, x80cc -O2: 252 B, x80cc -O3:
 | k_crc | 52 B / 38,008 | 46 B / 44,472 | 46 B / 42,680 | 0.89x | `0x0000` |
 | k_sort | 192 B / 154,404 | 269 B / 192,784 | 213 B / 179,472 | 0.86x | `0x06A0` |
 | k_sieve | 126 B / 284,676 | 96 B / 291,188 | 96 B / 291,188 | 0.98x | `0x00AC` |
-| k_string | 129 B / 60,156 | 0 B / folded | 0 B / folded | - | `0x2310` |
+| k_string | 127 B / 57,980 | 0 B / folded | 0 B / folded | - | `0x2310` |
 | k_muldiv | 0 B / folded | 0 B / folded | 0 B / folded | - | `0xE5E1` |
 | k_struct | 96 B / 8,264 | 134 B / 11,692 | 134 B / 11,692 | 0.71x | `0xFF90` |
 | k_calls | 45 B / 24,656 | 0 B / folded | 0 B / folded | - | `0x27B6` |
@@ -70,9 +70,9 @@ Subtracted `k_none` image sizes: V6CLANG -O2: 35 B, x80cc -O2: 252 B, x80cc -O3:
 | k_delta8 | 66 B / 47,936 | 60 B / 64,928 | 60 B / 63,136 | 0.76x | `0x009B` |
 | k_carry_mask | 72 B / 54,860 | 58 B / 61,084 | 58 B / 59,292 | 0.93x | `0x205B` |
 | k_bitreader | 107 B / 92,012 | 90 B / 103,964 | 90 B / 102,172 | 0.90x | `0x159E` |
-| k_state_dispatch | 200 B / 60,184 | 171 B / 69,020 | 171 B / 67,228 | 0.90x | `0x0766` |
+| k_state_dispatch | 188 B / 58,648 | 171 B / 69,020 | 171 B / 67,228 | 0.87x | `0x0766` |
 
-**Geometric mean V6CLANG -O2 / x80cc -O3: 0.852x** across 20 kernels timed on both compilers (excluding compile-time-folded results).
+**Geometric mean V6CLANG -O2 / x80cc -O3: 0.851x** across 20 kernels timed on both compilers (excluding compile-time-folded results).
 
 ## Decompression workloads
 

@@ -43,11 +43,13 @@
 #include "V6Clang.h"
 #include "MCTargetDesc/V6ClangMCTargetDesc.h"
 #include "V6ClangISelLowering.h"
+#include "llvm/CodeGen/LivePhysRegs.h"
 #include "llvm/CodeGen/MachineFunctionPass.h"
 #include "llvm/CodeGen/MachineInstrBuilder.h"
 #include "llvm/CodeGen/TargetInstrInfo.h"
 #include "llvm/CodeGen/TargetSubtargetInfo.h"
 #include "llvm/Support/CommandLine.h"
+#include <bitset>
 
 using namespace llvm;
 
@@ -766,6 +768,117 @@ static bool splitCopyCountdown(MachineBasicBlock &Loop) {
   return true;
 }
 
+static bool plainDispatchOp(const MachineInstr &Instr) {
+  return !Instr.isBundled() && !Instr.getFlags() && !Instr.getPreInstrSymbol() &&
+         !Instr.getPostInstrSymbol() &&
+         llvm::none_of(Instr.operands(), [](const MachineOperand &Op) {
+           return Op.isReg() ? Op.isUndef() : Op.getTargetFlags() != 0;
+         });
+}
+
+static bool singleDispatchEntry(const MachineBasicBlock &Block) {
+  return Block.pred_size() == 1 && !Block.hasAddressTaken() &&
+         !Block.isEHPad() && !Block.isInlineAsmBrIndirectTarget() &&
+         &Block != &Block.getParent()->front();
+}
+
+static bool twoWayDispatch(const MachineBasicBlock &Block) {
+  auto *Fall = Block.getNextNode();
+  if (!Fall || Block.succ_size() != 2 || !Block.isSuccessor(Fall) ||
+      Block.size() < 2)
+    return false;
+  const auto &Jump = Block.back();
+  return Jump.isConditionalBranch() && plainDispatchOp(Jump) &&
+         Jump.getOperand(0).isMBB() && Jump.getOperand(0).getMBB() != Fall &&
+         Block.isSuccessor(Jump.getOperand(0).getMBB());
+}
+
+static bool removeImpossibleDefault(MachineBasicBlock &Block) {
+  using namespace V6Clang;
+  auto *Fall = Block.getNextNode();
+  if (Block.size() != 2 || Block.front().getOpcode() != CPI ||
+      Block.back().getOpcode() != JNZ || !twoWayDispatch(Block) ||
+      !Block.front().getOperand(1).isImm() || !plainDispatchOp(Block.front()) ||
+      !singleDispatchEntry(Block))
+    return false;
+  const auto *TRI = Block.getParent()->getSubtarget().getRegisterInfo();
+  if (llvm::any_of(Fall->liveins(), [&](const auto &Live) {
+        return TRI->regsOverlap(Live.PhysReg, FLAGS);
+      }))
+    return false;
+
+  std::bitset<256> Possible;
+  Possible.set();
+  auto *Current = &Block;
+  for (unsigned Depth = 0; Depth < 8 && singleDispatchEntry(*Current); ++Depth) {
+    auto *Pred = *Current->pred_begin();
+    if (Pred == &Block || !twoWayDispatch(*Pred))
+      return false;
+    auto &Jump = Pred->back();
+    auto Compare = std::prev(Pred->end(), 2);
+    if (!plainDispatchOp(*Compare))
+      return false;
+    unsigned Pivot = 0;
+    if (Compare->getOpcode() == CPI && Compare->getOperand(1).isImm())
+      Pivot = uint8_t(Compare->getOperand(1).getImm());
+    else if (Compare->getOpcode() != ORAr || Compare->getOperand(2).getReg() != A)
+      return false;
+    bool Taken = Jump.getOperand(0).getMBB() == Current;
+    for (unsigned Value = 0; Value < Possible.size(); ++Value) {
+      bool Match;
+      switch (Jump.getOpcode()) {
+      case JZ: Match = Value == Pivot; break;
+      case JNZ: Match = Value != Pivot; break;
+      case JC: Match = Value < Pivot; break;
+      case JNC: Match = Value >= Pivot; break;
+      case JM: Match = ((Value - Pivot) & 128) != 0; break;
+      case JP: Match = ((Value - Pivot) & 128) == 0; break;
+      default: return false;
+      }
+      if (Taken != Match)
+        Possible.reset(Value);
+    }
+    if (Compare != Pred->begin()) {
+      auto &Mask = *std::prev(Compare);
+        if (Mask.getOpcode() == ANI && plainDispatchOp(Mask) &&
+          Mask.getOperand(2).isImm())
+        for (unsigned Value = 0; Value < Possible.size(); ++Value)
+          if (Value & ~Mask.getOperand(2).getImm())
+            Possible.reset(Value);
+      break;
+    }
+    Current = Pred;
+  }
+  if (Possible.count() != 1 ||
+      !Possible.test(uint8_t(Block.front().getOperand(1).getImm())))
+    return false;
+  Block.removeSuccessor(Block.back().getOperand(0).getMBB(), true);
+  Block.back().eraseFromParent();
+  Block.front().eraseFromParent();
+  return true;
+}
+
+static bool reuseDispatchCompare(MachineBasicBlock &Block) {
+  if (!singleDispatchEntry(Block) || Block.empty())
+    return false;
+  auto *Pred = *Block.pred_begin();
+  if (Pred == &Block || !twoWayDispatch(*Pred))
+    return false;
+  auto &Previous = *std::prev(Pred->end(), 2);
+  auto &Compare = Block.front();
+  for (auto *Instr : {&Previous, &Compare})
+    if (Instr->getOpcode() != V6Clang::CPI || !plainDispatchOp(*Instr) ||
+      !Instr->getOperand(1).isImm())
+      return false;
+  if (Previous.getOperand(1).getImm() != Compare.getOperand(1).getImm())
+    return false;
+  Compare.eraseFromParent();
+  if (!Block.isLiveIn(V6Clang::FLAGS))
+    Block.addLiveIn(V6Clang::FLAGS);
+  recomputeLivenessFlags(*Pred);
+  return true;
+}
+
 bool V6ClangBranchOpt::runOnMachineFunction(MachineFunction &MF) {
   if (DisableBranchOpt)
     return false;
@@ -779,6 +892,12 @@ bool V6ClangBranchOpt::runOnMachineFunction(MachineFunction &MF) {
   Changed |= removeRedundantJMP(MF);
   Changed |= foldConditionalReturns(MF);
   Changed |= removeDeadBlocks(MF);
+  if (MF.getRegInfo().tracksLiveness()) {
+    for (auto &Block : MF)
+      Changed |= removeImpossibleDefault(Block);
+    for (auto &Block : MF)
+      Changed |= reuseDispatchCompare(Block);
+  }
   if (!MF.getFunction().hasOptSize() && !MF.getFunction().hasOptNone())
     for (auto &MBB : MF)
       Changed |= splitCopyCountdown(MBB);

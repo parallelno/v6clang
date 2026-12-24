@@ -23,13 +23,13 @@ flowchart LR
 | Batch | Scope | Decision |
 | --- | --- | --- |
 | 3A (#12) | Reuse an existing word patch for a byte operand | Implemented for zero-high unsigned bounds. |
-| 3B (#15) | Dense byte switches | Compare dispatch strategies including register preservation. |
+| 3B (#15) | Dense byte switches | Implemented compare reuse and unreachable default elimination. |
 | 3C (#14) | Alternating row direction | Require an independent, order-insensitive nest with a measurable row reset cost. |
 | Follow-up | Spill placement | Treat changing loop state separately from invariants. |
 
 Keep stack-pointer streaming deferred. Do not add comparison kernels or
 change their C algorithms. The [current report](../tests/benchmarks/results.md)
-has a 0.852x geometric mean against x80cc `-O3` over 20 timed kernels.
+has a 0.851x geometric mean against x80cc `-O3` over 20 timed kernels.
 
 ## Assembly survey
 
@@ -148,14 +148,44 @@ Both modes matched the host reference (`0xF460`).
 The [eight-way dispatch](../tests/benchmarks/src/x80cc_kernels.c#L451) masks
 the selector with 7 and branches through a compare tree beginning with
 `CPI 3; JM` and `CPI 5; JP`. Baseline: 200 bytes, 60,184 cycles, `0x0766`.
-First count comparisons and taken paths for the actual 192 selectors.
-Compare the current tree with a balanced unsigned tree and a dense table
-including bounds checks, table bytes, relocations, live HL preservation
-and spills. [Target lowering](../llvm/lib/Target/V6Clang/V6ClangISelLowering.cpp)
-expands `BR_JT` and `BRIND`; do not enable generic tables without selection,
-assembly, object and linker support. Retain tree fallback for sparse cases,
-size regressions or unsupported relocations. Test all selector values,
-default, holes, nonzero minima and shared destinations.
+The selector repeats `1,0,3,2,5,4,7,6` 24 times. The original tree executes
+2, 3, 4, 3, 4, 3, 4 and 4 tests for selectors 0 through 7 respectively.
+The following costs exclude the common load, mask and case bodies.
+
+| Strategy | Dispatch bytes | Mean cycles per selector |
+| --- | ---: | ---: |
+| Original compare tree | 44 | 66 |
+| Balanced unsigned tree, three tests per path | 34 | 58.5 |
+| Eight three-byte `JMP` entries with unaligned base | 37 | 68 |
+| Simplified compare tree | 32 | 58 |
+
+The balanced tree uses `ORA A` instead of `CPI` for the 0/1 split. The
+table needs no range check after `ANI 7`. With BC and DE live, one possible
+sequence is `MOV L,A; ADD A; ADD L; LXI H,table; ADD L; MOV L,A; MOV A,H;
+ACI 0; MOV H,A; PCHL`. It needs a base relocation and eight case addresses.
+The cost includes the selected `JMP` but assumes free HL. Preserving live HL
+with a push and case-entry pops costs another 28 cycles. These alternatives
+are instruction cost models, not measured ROMs. Generic `BR_JT` and `BRIND`
+remain disabled in [target lowering](../llvm/lib/Target/V6Clang/V6ClangISelLowering.cpp).
+
+The [branch pass](../llvm/lib/Target/V6Clang/V6ClangBranchOpt.cpp) walks up to
+eight single-entry edges backwards. It filters the 256 possible accumulator
+values by each taken or fallthrough condition, including the sign bit of the
+wrapped byte subtraction for `JM`/`JP`. A preceding `ANI` can restrict the
+set further. A final `CPI; JNZ` can disappear only if the comparison must be
+equal and the fallthrough does not need the flags. Separately, an identical
+unpatched `CPI` across a single incoming branch reuses its predecessor's flags.
+
+The two impossible defaults save `48 * 20` cycles. Reusing the `CPI 5` flags
+on the upper arm saves `72 * 8` more. The [regression](../tests/lit/CodeGen/V6Clang/byte-dispatch.c)
+checks dense and sparse switches, including holes and shared destinations.
+All 256 input bytes matched the host checksum `0xB1C2` at `-O2`, `-Os` and
+with branch optimization disabled.
+
+The complete runner measured 188 bytes and 58,648 cycles for `k_state_dispatch`
+(`0x0766`), matching the predicted 1,536-cycle reduction. Flag reuse also
+removed a repeated `CPI 0x69` in `k_string`: 129 to 127 bytes and 60,156 to
+57,980 cycles (`0x2310`). All other workloads were unchanged.
 
 ## 3C: Traversal and spills
 
