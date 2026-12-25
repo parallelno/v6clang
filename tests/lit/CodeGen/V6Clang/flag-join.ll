@@ -1,6 +1,19 @@
 ; RUN: split-file %s %t
 ; RUN: llc -mtriple=i8080-unknown-v6clang -run-pass=v6clang-redundant-flag-elim -verify-machineinstrs %t/flags.mir -o - | FileCheck %s
 
+; CHECK-LABEL: name: direct_add
+; CHECK-NOT: MOVrr
+; CHECK: JC %bb.2
+; CHECK-NOT: LXI
+; CHECK: DAD {{(killed )?}}$de
+; CHECK-LABEL: name: live_half
+; CHECK: JC %bb.2
+; CHECK: LXI 0
+; CHECK: DAD {{(killed )?}}$de
+; CHECK-LABEL: name: live_carry
+; CHECK: JNC %bb.2
+; CHECK: LXI 0
+; CHECK: DAD {{(killed )?}}$de
 ; CHECK-LABEL: name: carry
 ; CHECK-NOT: RLC
 ; CHECK: ADDr
@@ -23,6 +36,57 @@
 ; CHECK: JNZ %bb.4
 
 ;--- flags.mir
+---
+name: direct_add
+tracksRegLiveness: true
+body: |
+  bb.0:
+    liveins: $de, $hl, $flags
+    $b = MOVrr $d
+    $c = MOVrr $e
+    JNC %bb.2, implicit $flags
+  bb.1:
+    liveins: $hl
+    $bc = LXI 0
+  bb.2:
+    liveins: $bc, $hl
+    DAD $bc, implicit-def $hl, implicit-def $flags, implicit $hl
+    RET implicit $hl, implicit-def $sp, implicit $sp
+...
+---
+name: live_half
+tracksRegLiveness: true
+body: |
+  bb.0:
+    liveins: $bc, $hl, $flags
+    $d = MOVrr $b
+    $e = MOVrr $c
+    JC %bb.2, implicit $flags
+  bb.1:
+    liveins: $hl
+    $de = LXI 0
+  bb.2:
+    liveins: $de, $hl
+    DAD $de, implicit-def $hl, implicit-def $flags, implicit $hl
+    RET implicit $hl, implicit $e, implicit-def $sp, implicit $sp
+...
+---
+name: live_carry
+tracksRegLiveness: true
+body: |
+  bb.0:
+    liveins: $bc, $hl, $flags
+    $d = MOVrr $b
+    $e = MOVrr $c
+    JNC %bb.2, implicit $flags
+  bb.1:
+    liveins: $hl
+    $de = LXI 0
+  bb.2:
+    liveins: $de, $hl
+    DAD $de, implicit-def $hl, implicit-def $flags, implicit $hl
+    RET implicit $hl, implicit $flags, implicit-def $sp, implicit $sp
+...
 ---
 name: carry
 tracksRegLiveness: true

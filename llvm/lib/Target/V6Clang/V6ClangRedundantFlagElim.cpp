@@ -39,6 +39,7 @@
 #include "llvm/ADT/DenseMap.h"
 #include "llvm/ADT/SmallSet.h"
 #include "llvm/CodeGen/LivePhysRegs.h"
+#include "llvm/CodeGen/MachineBranchProbabilityInfo.h"
 #include "llvm/CodeGen/MachineFunctionPass.h"
 #include "llvm/CodeGen/MachineInstrBuilder.h"
 #include "llvm/CodeGen/TargetInstrInfo.h"
@@ -374,6 +375,92 @@ static bool reuseIncomingCarry(MachineBasicBlock &Join, const TargetInstrInfo &T
   return true;
 }
 
+static bool foldConditionalAdd(MachineBasicBlock &Head, const TargetInstrInfo &TII,
+                               const TargetRegisterInfo &TRI) {
+  auto Jump = Head.getFirstTerminator();
+  if (!Head.getParent()->getRegInfo().tracksLiveness() ||
+      Jump == Head.end() || std::next(Jump) != Head.end() ||
+      (Jump->getOpcode() != V6Clang::JC && Jump->getOpcode() != V6Clang::JNC) ||
+      std::distance(Head.begin(), Jump) < 2 || Head.succ_size() != 2 ||
+      !Jump->getOperand(0).isMBB())
+    return false;
+  auto *Arm = Head.getNextNode();
+  auto *Join = Jump->getOperand(0).getMBB();
+  if (!Arm || Arm->getNextNode() != Join || !Head.isSuccessor(Arm) ||
+      !Head.isSuccessor(Join) || Arm->pred_size() != 1 || Arm->succ_size() != 1 ||
+      !Arm->isSuccessor(Join) || Join->pred_size() != 2 || Arm->hasAddressTaken() ||
+      Join->hasAddressTaken() || Arm->isEHPad() || Join->isEHPad() ||
+      Arm->size() != 1 || Join->empty())
+    return false;
+  auto Low = std::prev(Jump);
+  auto High = std::prev(Low);
+  auto &Zero = Arm->front();
+  auto &Add = Join->front();
+  for (const MachineInstr *MI : {&*High, &*Low, &*Jump, &Zero, &Add})
+    if (MI->isBundled() || MI->getPreInstrSymbol() || MI->getPostInstrSymbol())
+      return false;
+  if (Zero.getOpcode() != V6Clang::LXI || !Zero.getOperand(1).isImm() ||
+      Zero.getOperand(1).getTargetFlags() || Zero.getOperand(1).getImm() ||
+      Add.getOpcode() != V6Clang::DAD || High->getOpcode() != V6Clang::MOVrr ||
+      Low->getOpcode() != V6Clang::MOVrr)
+    return false;
+  Register Temp = Zero.getOperand(0).getReg();
+  if ((Temp != V6Clang::DE && Temp != V6Clang::BC) ||
+      Add.getOperand(0).getReg() != Temp)
+    return false;
+  Register Src = Temp == V6Clang::DE ? V6Clang::BC : V6Clang::DE;
+  auto Copies = [&](const MachineInstr &Move, unsigned Half) {
+    return Move.getOperand(0).getReg() == TRI.getSubReg(Temp, Half) &&
+           Move.getOperand(1).getReg() == TRI.getSubReg(Src, Half) &&
+           !Move.getOperand(1).isUndef();
+  };
+  if (!Copies(*High, V6Clang::sub_hi) || !Copies(*Low, V6Clang::sub_lo))
+    return false;
+  for (auto It = std::next(Join->begin()); It != Join->end(); ++It) {
+    if (It->isInlineAsm() || It->isCall() || It->isBundled() ||
+        It->readsRegister(V6Clang::FLAGS, &TRI))
+      return false;
+    if (!It->modifiesRegister(V6Clang::FLAGS, &TRI))
+      continue;
+    if (It->getOpcode() == V6Clang::INRr || It->getOpcode() == V6Clang::DCRr ||
+        It->getOpcode() == V6Clang::INRM || It->getOpcode() == V6Clang::DCRM)
+      return false;
+    break;
+  }
+  LivePhysRegs Live(TRI);
+  Live.addLiveOuts(*Join);
+  for (auto It = Join->end(); It != std::next(Join->begin());)
+    Live.stepBackward(*--It);
+  const auto &MRI = Head.getParent()->getRegInfo();
+  if (!Live.available(MRI, Temp))
+    return false;
+  for (MCRegAliasIterator Alias(V6Clang::FLAGS, &TRI, true); Alias.isValid(); ++Alias)
+    if (Live.contains(*Alias))
+      return false;
+
+  if (Head.hasSuccessorProbabilities()) {
+    MachineBranchProbabilityInfo Probabilities;
+    auto First = Head.succ_begin();
+    auto Second = std::next(First);
+    auto FirstProb = Probabilities.getEdgeProbability(&Head, First);
+    Head.setSuccProbability(First, Probabilities.getEdgeProbability(&Head, Second));
+    Head.setSuccProbability(Second, FirstProb);
+  }
+  Jump->setDesc(TII.get(Jump->getOpcode() == V6Clang::JC ? V6Clang::JNC
+                                                        : V6Clang::JC));
+  High->eraseFromParent();
+  Low->eraseFromParent();
+  Zero.eraseFromParent();
+  Add.getOperand(0).setReg(Src);
+  Arm->splice(Arm->end(), Join, Add.getIterator());
+  recomputeLiveIns(*Join);
+  recomputeLiveIns(*Arm);
+  recomputeLivenessFlags(*Join);
+  recomputeLivenessFlags(*Arm);
+  recomputeLivenessFlags(Head);
+  return true;
+}
+
 bool V6ClangRedundantFlagElim::runOnMachineFunction(MachineFunction &MF) {
   if (DisableRedundantFlagElim)
     return false;
@@ -386,6 +473,7 @@ bool V6ClangRedundantFlagElim::runOnMachineFunction(MachineFunction &MF) {
     const auto *TII = MF.getSubtarget().getInstrInfo();
     const auto *TRI = MF.getSubtarget().getRegisterInfo();
     Changed |= reuseIncomingCarry(MBB, *TII, *TRI);
+    Changed |= foldConditionalAdd(MBB, *TII, *TRI);
     auto Jump = MBB.getFirstTerminator();
     if (Jump != MBB.end() &&
         (Jump->getOpcode() == V6Clang::JP || Jump->getOpcode() == V6Clang::JM) &&

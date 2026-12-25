@@ -54,12 +54,12 @@ Subtracted `k_none` image sizes: V6CLANG -O2: 35 B, x80cc -O2: 252 B, x80cc -O3:
 | k_sieve | 95 B / 267,780 | 96 B / 291,188 | 96 B / 291,188 | 0.92x | `0x00AC` |
 | k_string | 127 B / 57,980 | 0 B / folded | 0 B / folded | - | `0x2310` |
 | k_muldiv | 0 B / folded | 0 B / folded | 0 B / folded | - | `0xE5E1` |
-| k_struct | 96 B / 8,264 | 134 B / 11,692 | 134 B / 11,692 | 0.71x | `0xFF90` |
+| k_struct | 95 B / 8,136 | 134 B / 11,692 | 134 B / 11,692 | 0.70x | `0xFF90` |
 | k_calls | 45 B / 24,656 | 0 B / folded | 0 B / folded | - | `0x27B6` |
 | k_long | 0 B / folded | 0 B / folded | 0 B / folded | - | `0xB2E8` |
 | k_memset | 79 B / 31,328 | 55 B / 52,056 | 55 B / 52,056 | 0.60x | `0x0855` |
 | k_columns | 102 B / 174,224 | 100 B / 196,308 | 100 B / 196,308 | 0.89x | `0x1E00` |
-| k_bits | 156 B / 103,532 | 113 B / 118,400 | 113 B / 118,400 | 0.87x | `0xCD14` |
+| k_bits | 155 B / 102,332 | 113 B / 118,400 | 113 B / 118,400 | 0.86x | `0xCD14` |
 | k_strings | 369 B / 187,688 | 237 B / 191,812 | 320 B / 194,884 | 0.96x | `0xFF4E` |
 | k_structs | 393 B / 67,408 | 339 B / 104,232 | 366 B / 89,052 | 0.76x | `0xE82A` |
 | k_longs | 219 B / 60,192 | 233 B / 63,356 | 254 B / 63,328 | 0.95x | `0x6353` |
@@ -68,11 +68,11 @@ Subtracted `k_none` image sizes: V6CLANG -O2: 35 B, x80cc -O2: 252 B, x80cc -O3:
 | k_plane_write | 92 B / 26,968 | 90 B / 28,508 | 109 B / 27,868 | 0.97x | `0x5F80` |
 | k_copy_dynamic | 95 B / 62,940 | 116 B / 81,612 | 116 B / 81,612 | 0.77x | `0x7F87` |
 | k_delta8 | 66 B / 47,936 | 60 B / 64,928 | 60 B / 63,136 | 0.76x | `0x009B` |
-| k_carry_mask | 72 B / 54,860 | 58 B / 61,084 | 58 B / 59,292 | 0.93x | `0x205B` |
-| k_bitreader | 107 B / 92,012 | 90 B / 103,964 | 90 B / 102,172 | 0.90x | `0x159E` |
+| k_carry_mask | 71 B / 53,324 | 58 B / 61,084 | 58 B / 59,292 | 0.90x | `0x205B` |
+| k_bitreader | 102 B / 77,724 | 90 B / 103,964 | 90 B / 102,172 | 0.76x | `0x159E` |
 | k_state_dispatch | 188 B / 58,648 | 171 B / 69,020 | 171 B / 67,228 | 0.87x | `0x0766` |
 
-**Geometric mean V6CLANG -O2 / x80cc -O3: 0.844x** across 20 kernels timed on both compilers (excluding compile-time-folded results).
+**Geometric mean V6CLANG -O2 / x80cc -O3: 0.835x** across 20 kernels timed on both compilers (excluding compile-time-folded results).
 
 ## Decompression workloads
 

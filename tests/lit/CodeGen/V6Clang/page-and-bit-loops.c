@@ -10,7 +10,11 @@ unsigned char stream[256];
 // CHECK: ADD{{[ \t]+}}A
 // CHECK-NEXT: INR{{[ \t]+}}A
 // CHECK-NOT: RLC
-// CHECK: JC
+// CHECK-NOT: MOV D, B
+// CHECK: JNC [[SKIP:\.LBB[0-9_]+]]
+// CHECK-NOT: LXI
+// CHECK: DAD B
+// CHECK-NEXT: [[SKIP]]:
 unsigned read_stream(void) {
   unsigned char state = 128, offset = 0;
   unsigned total = 0;
@@ -25,6 +29,45 @@ unsigned read_stream(void) {
     if (top)
       total += index;
   }
+  return total;
+}
+
+// CHECK-LABEL: mask_prefix:
+// CHECK: INR [[INDEX:[BCDE]]]
+// CHECK-NEXT: MOV A, [[INDEX]]
+// CHECK-NEXT: CPI
+void mask_prefix(void) {
+  for (unsigned char index = 0; index < 160; ++index)
+    stream[index] = -(stream[index] < index);
+}
+
+static const unsigned char *cursor;
+static unsigned char pending, remaining;
+
+static unsigned char next_bit(void) {
+  if (!remaining) {
+    pending = *cursor++;
+    remaining = 8;
+  }
+  unsigned char top = pending >> 7;
+  pending <<= 1;
+  --remaining;
+  return top;
+}
+
+// CHECK-LABEL: refill:
+// CHECK: SHLD cursor
+// CHECK-NEXT: DCX H
+// CHECK-NEXT: SHLD [[PATCH:[^+ ]+]]+1
+// CHECK-NEXT: INX H
+// CHECK: [[PATCH]]:
+// CHECK-NEXT: LXI H, 0
+unsigned refill(void) {
+  cursor = stream;
+  remaining = 0;
+  int total = 0;
+  for (int index = 0; index < 352; ++index)
+    total = next_bit() ? total + index : total ^ 37;
   return total;
 }
 
@@ -48,3 +91,5 @@ unsigned sum_pages(void) {
   }
   return total;
 }
+
+int main(void) { return refill(); }

@@ -137,11 +137,43 @@ without live pair aliases. Preserve live-out flags or decline. Test 1, 128,
 zero trips, 257 groups, partial groups and register pressure. Reject changes
 that add spills or change the number or order of visible accesses.
 
+## 4B: Byte arithmetic and bit streams
+
+The carry flag holds the next input bit. A patched reload is an instruction
+whose immediate bytes are written at run time by a spill store. The store
+and the label on the reload must stay paired.
+
+| Kernel | Phase 4A bytes / clocks | Phase 4B bytes / clocks | Clocks saved |
+|---|---:|---:|---:|
+| `k_bitreader` | 107 / 92,012 | 102 / 77,724 | 14,288 |
+| `k_carry_mask` | 72 / 54,860 | 71 / 53,324 | 1,536 |
+| `k_bits` | 156 / 103,532 | 155 / 102,332 | 1,200 |
+| `k_struct` | 96 / 8,264 | 95 / 8,136 | 128 |
+
+The [full matrix](../tests/benchmarks/results.md) showed no other workload
+changes. The 20-kernel geometric mean cycle ratio against x80cc `-O3` fell
+from 0.844x to 0.835x.
+
+* **Conditional add.** After carry reuse, `MOV D,B; MOV E,C; JC add;
+  LXI D,0; add: DAD D` becomes `JNC skip; DAD B; skip:`. The zero path
+  skips the add entirely. Require a real zero, dead temporary pair (including
+  both halves) and dead outgoing flags: even adding zero changes carry.
+  Invert the branch weights with the condition. Six input streams at `-O2`
+  and `-Os` matched a host reference, including 16-bit wraparound.
+* **Byte update.** `MOV A,E; INR A; MOV E,A` becomes `INR E; MOV A,E`.
+  Both results remain available for a following nonzero compare. `DCR` works
+  the same way. The update preserves carry, and the move preserves all flags.
+  Removing one move saves eight clocks on each of 192 iterations.
+* **Cursor restoration.** When the load/store pass selects a one-step walk,
+  `PUSH H; DCX H; SHLD patch+1; POP H` becomes `DCX H; SHLD patch+1; INX H`.
+  The opposite direction uses `DCX` to restore HL. The pointer update and
+  patch store remain ordered. Replacing the 28-clock save/restore with an
+  eight-clock inverse step saves 20 clocks on each of 60 refills.
+
 ## Later batches
 
 | Batch | Investigation | Gate before implementation |
 |---|---|---|
-| 4B | Compare accumulator moves, masks and flag reuse in `k_bits`, `k_carry_mask`, `k_bitreader` | Show a repeated sequence and prove flag compatibility, including live carry across joins. |
 | 4C | Look for duplicated tails and repeated materialization in `k_strings` and shared programs | Include new branches, relocation bytes and execution frequency in the cost. |
 
 Keep `k_memset` as a speed control: its larger image buys a substantial cycle

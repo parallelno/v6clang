@@ -2066,6 +2066,43 @@ static bool foldPatchedBounds(MachineFunction &MF) {
   return Changed;
 }
 
+static bool shortenRegisterUpdates(MachineBasicBlock &Block) {
+  auto Plain = [](const MachineInstr &MI) {
+    return !MI.isBundled() && !MI.getPreInstrSymbol() && !MI.getPostInstrSymbol() &&
+           !MI.getFlag(MachineInstr::FrameSetup) &&
+           !MI.getFlag(MachineInstr::FrameDestroy);
+  };
+  bool Changed = false;
+  for (auto It = Block.begin(); It != Block.end();) {
+    auto First = It++;
+    if (It == Block.end() || std::next(It) == Block.end())
+      break;
+    auto Last = std::next(It);
+    if (!Plain(*First) || !Plain(*It) || !Plain(*Last))
+      continue;
+    if (First->getOpcode() == V6Clang::MOVrr && isDcrOrInr(*It) &&
+        Last->getOpcode() == V6Clang::MOVrr &&
+        First->getOperand(0).getReg() == V6Clang::A &&
+        It->getOperand(0).getReg() == V6Clang::A &&
+        Last->getOperand(1).getReg() == V6Clang::A &&
+        !First->getOperand(1).isUndef() && !It->getOperand(1).isUndef() &&
+        !Last->getOperand(1).isUndef()) {
+      Register Reg = First->getOperand(1).getReg();
+      if (Reg == V6Clang::A || Last->getOperand(0).getReg() != Reg)
+        continue;
+      It->getOperand(0).setReg(Reg);
+      It->getOperand(1).setReg(Reg);
+      Last->getOperand(0).setReg(V6Clang::A);
+      Last->getOperand(1).setReg(Reg);
+      First->eraseFromParent();
+      Changed = true;
+    }
+  }
+  if (Changed)
+    recomputeLivenessFlags(Block);
+  return Changed;
+}
+
 bool V6ClangPeephole::runOnMachineFunction(MachineFunction &MF) {
   if (DisablePeephole)
     return false;
@@ -2110,6 +2147,7 @@ bool V6ClangPeephole::runOnMachineFunction(MachineFunction &MF) {
     Changed |= eliminateTailCall(MBB);
     Changed |= foldMviAluImm(MBB);
     Changed |= foldMviZeroToXraA(MBB);
+    Changed |= shortenRegisterUpdates(MBB);
   }
   Changed |= foldPatchedBounds(MF);
   return Changed;

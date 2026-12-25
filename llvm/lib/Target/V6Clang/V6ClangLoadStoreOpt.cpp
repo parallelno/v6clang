@@ -307,6 +307,30 @@ static bool foldDynamicCursor(MachineBasicBlock &MBB) {
             BuildMI(MBB, Current, MI.getDebugLoc(), TII->get(V6Clang::DAD))
                 .addReg(Stride);
           } else {
+            if (Steps == 1 && Current != MBB.begin() &&
+                std::next(It) != MBB.end() && std::next(It, 2) != MBB.end()) {
+              auto Save = std::prev(Current);
+              auto Store = std::next(It);
+              auto Restore = std::next(Store);
+              auto Plain = [](const MachineInstr &Inst) {
+                return !Inst.isBundled() && !Inst.getFlags() &&
+                       !Inst.getPreInstrSymbol() && !Inst.getPostInstrSymbol();
+              };
+              if (Save->getOpcode() == V6Clang::PUSH &&
+                  Save->getOperand(0).getReg() == V6Clang::HL &&
+                  Store->getOpcode() == V6Clang::SHLD &&
+                  Store->getOperand(1).isMCSymbol() &&
+                  Store->getOperand(1).getTargetFlags() == V6ClangII::MO_PATCH_IMM &&
+                  Restore->getOpcode() == V6Clang::POP &&
+                  Restore->getOperand(0).getReg() == V6Clang::HL &&
+                  Plain(*Save) && Plain(*Store) && Plain(*Restore)) {
+                unsigned Undo = Delta < 0 ? V6Clang::INX : V6Clang::DCX;
+                BuildMI(MBB, Restore, Restore->getDebugLoc(), TII->get(Undo),
+                        V6Clang::HL).addReg(V6Clang::HL);
+                Restore->eraseFromParent();
+                Save->eraseFromParent();
+              }
+            }
             for (int Step = 0; Step < Steps; ++Step)
               BuildMI(MBB, Current, MI.getDebugLoc(), TII->get(Op), V6Clang::HL)
                   .addReg(V6Clang::HL);
