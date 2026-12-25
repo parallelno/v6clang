@@ -64,8 +64,8 @@ EXPECTED = {"bsort": 0x98, "sieve": 0xEC, "fib_crc": 0x2B, "fannkuch": 0x10,
             "lfsr16": 0x1D}
 KERNEL_CHECKSUMS = {
     "k_none": 0x0000, "k_sum": 0x4E84, "k_fill": 0x7F80, "k_bytes": 0x005A,
-    "k_crc": 0x0000, "k_sort": 0x06A0, "k_sieve": 0x00AC, "k_string": 0x2310,
-    "k_muldiv": 0xE5E1, "k_struct": 0xFF90, "k_calls": 0x27B6, "k_long": 0xB2E8,
+    "k_crc": 0x0000, "k_sort": 0x06A0, "k_sieve": 0x00AC,
+    "k_muldiv": 0xE5E1, "k_struct": 0xFF90, "k_calls": 0x27B6,
     "k_memset": 0x0855, "k_columns": 0x1E00, "k_bits": 0xCD14,
     "k_strings": 0xFF4E, "k_structs": 0xE82A, "k_longs": 0x6353, "k_pressure": 0x20C7,
     "k_page_lookup": 0x61E0, "k_plane_write": 0x5F80, "k_copy_dynamic": 0x7F87,
@@ -470,12 +470,12 @@ def executable_size(symbols: Path, image: bytes, x80: bool) -> int:
 def measure_kernel(compiler: Path, source: Path, kernel: str, expected: int, x80: bool,
                    work: Path, blocks: list[bytes] | None = None,
                    screen: bytes | None = None, video: bool = False,
-                   keep_rom_as: Path | None = None, x80_opt: str = "-O3") -> tuple[int, int, int | None]:
+                   keep_rom_as: Path | None = None) -> tuple[int, int, int | None]:
     image = work / (f"{kernel}.bin" if x80 else f"{kernel}.rom")
     if x80:
         symbols = image.with_suffix(".sym")
         pattern = r"^_main: EQU 0x([0-9A-Fa-f]+)[ \t]*$"
-        flags = [x80_opt, "--target=test"]
+        flags = ["-O3", "--target=test"]
         if video:
             flags.append("--stack-top=0x8000")
         if blocks is not None or screen is not None:
@@ -550,7 +550,7 @@ def run_x80_kernels(x80: Path | None) -> tuple[list[str], bool]:
         lines += [f"Local x80cc: `{version}`.", ""]
 
     lines += [
-        "V6CLANG runs at `-O2`; x80cc uses `-O2` and `-O3` with `--target=test`.",
+        "V6CLANG runs at `-O2`; x80cc uses `-O3 --target=test`.",
         "Cycles exclude each ROM's measured startup and shutdown, plus the remaining",
         "`k_none` entry overhead. Extra image bytes are measured relative to each",
         "compiler and optimization level's `k_none` image and include kernel-specific data and padding.",
@@ -572,15 +572,15 @@ def run_x80_kernels(x80: Path | None) -> tuple[list[str], bool]:
             return lines[:2] + [message, ""], True
         v6_source = work / "kernels-v6.c"
         v6_source.write_text(adapted, encoding="utf-8")
-        compilers = [("V6CLANG -O2", V6CLANG_CLANG, v6_source, False, "-O2")]
+        compilers = [("V6CLANG -O2", V6CLANG_CLANG, v6_source, False)]
         if x80 is not None:
-            compilers.extend((f"x80cc {opt}", x80, x80_source, True, opt) for opt in ("-O2", "-O3"))
-        for name, compiler, source, is_x80, opt in compilers:
+            compilers.append(("x80cc -O3", x80, x80_source, True))
+        for name, compiler, source, is_x80 in compilers:
             baseline = None
             for kernel, expected in KERNEL_CHECKSUMS.items():
                 try:
                     size, cycles, _ = measure_kernel(
-                        compiler, source, kernel, expected, is_x80, work, x80_opt=opt)
+                        compiler, source, kernel, expected, is_x80, work)
                     if kernel == "k_none":
                         baseline = cycles
                         baseline_sizes[name] = size
@@ -599,15 +599,15 @@ def run_x80_kernels(x80: Path | None) -> tuple[list[str], bool]:
         lines.extend(["", f"Subtracted `k_none` image sizes: {sizes}."])
     lines.extend([
         "",
-        "| Kernel | V6CLANG -O2 bytes / cycles | x80cc -O2 bytes / cycles | x80cc -O3 bytes / cycles | V6/x80 -O3 | Expected HL |",
-        "|---|---:|---:|---:|---:|---:|",
+        "| Kernel | V6CLANG -O2 bytes / cycles | x80cc -O3 bytes / cycles | V6/x80 -O3 | Expected HL |",
+        "|---|---:|---:|---:|---:|",
     ])
     ratios = []
     for kernel, checksum in KERNEL_CHECKSUMS.items():
         if kernel == "k_none":
             continue
         cells = []
-        for name in ("V6CLANG -O2", "x80cc -O2", "x80cc -O3"):
+        for name in ("V6CLANG -O2", "x80cc -O3"):
             result = measured.get((name, kernel))
             if result is None:
                 cells.append("SKIPPED" if name.startswith("x80cc") and not have_x80 else "FAIL")

@@ -40,7 +40,7 @@ struct Point points[16];
 
 /* Integer loop: a running total. */
 int k_sum(void) {
-    int t = 0;
+    volatile int t = 0;
     for (int i = 1; i <= 200; i++) t += i;
     return t;
 }
@@ -125,19 +125,9 @@ static int length(const char *s) {
     return (int)(p - s);
 }
 
-int k_string(void) {
-    int n = 0, vowels = 0;
-    for (int r = 0; r < 8; r++) {
-        n += length(text);
-        for (const char *p = text; *p; p++)
-            if (*p == 'a' || *p == 'e' || *p == 'i' || *p == 'o' || *p == 'u') vowels++;
-    }
-    return n * 16 + vowels;
-}
-
 /* Multiplication and division by the runtime. */
 int k_muldiv(void) {
-    unsigned int s = 0;
+    volatile unsigned int s = 0;
     for (unsigned int i = 1; i < 100; i++) s += i * i / (i % 7 + 1);
     return (int)s;
 }
@@ -173,19 +163,6 @@ int k_calls(void) {
 static int REC fib(int n) { return n < 2 ? n : fib(n - 1) + fib(n - 2); }
 
 int REC k_fib(void) { return fib(15); }
-
-/* Thirty-two-bit arithmetic. */
-int k_long(void) {
-    long a = 1, b = 1;
-    for (int i = 0; i < 40; i++) {
-        long c = a + b;
-        a = b;
-        b = c;
-    }
-    long s = 0;
-    for (int i = 0; i < 50; i++) s += (long)i * 1000L;
-    return (int)(b ^ (b >> 16)) ^ (int)s;
-}
 
 /* The loops of a real program's screen routines (c8080's Color Lines, examples/c8080), which
  * the kernels above missed: memory filled through a pointer and a sixteen-bit count, the way
@@ -251,9 +228,7 @@ int k_bits(void) {
     return s;
 }
 
-/* The same subjects as k_string, k_struct and k_long, which an optimiser can work out while
- * compiling, with their input read from a volatile object, so that the code has to run; and a loop
- * with more values alive than the machine has registers. */
+/* Runtime input for the string, structure, arithmetic and register-pressure kernels. */
 volatile unsigned char input = 1;
 
 /* Strings: copied, measured, turned round in place and compared. */

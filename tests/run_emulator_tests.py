@@ -7,6 +7,14 @@ from benchmarks.run_benchmarks import V6CLANG_CLANG, run_checked, run_kernel_rom
 
 
 CASES = {
+    "volatile_sum_live_low_byte": (20100, """
+        int main(void) {
+            volatile int total = 0;
+            for (int i = 1; i <= 200; ++i)
+                total += i;
+            return total;
+        }
+    """),
     "page_offsets": (0, """
         volatile unsigned words[256] __attribute__((aligned(256)));
         volatile unsigned char bytes[256] __attribute__((aligned(256)));

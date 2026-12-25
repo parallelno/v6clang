@@ -2706,7 +2706,14 @@ bool V6ClangInstrInfo::expandPostRAPseudo(MachineInstr &MI) const {
 
     if (DstReg == V6Clang::HL) {
       emitLHLD(MI);
-    } else if (DstReg == V6Clang::DE) {
+      MI.eraseFromParent();
+      return true;
+    }
+
+    // LHLD overwrites both halves even if only one is redefined later.
+    bool HLDead = isRegDeadAtMI(V6Clang::H, MI, MBB, &RI) &&
+                  isRegDeadAtMI(V6Clang::L, MI, MBB, &RI);
+    if (DstReg == V6Clang::DE) {
       // dst=DE, HL dead: LHLD addr; XCHG (4B / 24cc).
       //   HL is scratch — LHLD overwrites it, XCHG moves loaded value
       //   into DE; HL ends up holding old DE which is dead anyway.
@@ -2715,7 +2722,7 @@ bool V6ClangInstrInfo::expandPostRAPseudo(MachineInstr &MI) const {
       //   the first XCHG is dead, since the second XCHG overwrites HL
       //   with the loaded value). If DE wasn't live before, annotate
       //   the first XCHG's DE read as undef.
-      if (isRegDeadAtMI(V6Clang::HL, MI, MBB, &RI)) {
+      if (HLDead) {
         emitLHLD(MI);
         BuildMI(MBB, MI, DL, get(V6Clang::XCHG));
       } else {
@@ -2731,7 +2738,6 @@ bool V6ClangInstrInfo::expandPostRAPseudo(MachineInstr &MI) const {
       MCRegister DstLo = RI.getSubReg(DstReg, V6Clang::sub_lo);
       MCRegister DstHi = RI.getSubReg(DstReg, V6Clang::sub_hi);
 
-      bool HLDead = isRegDeadAtMI(V6Clang::HL, MI, MBB, &RI);
       bool ADead  = isRegDeadAtMI(V6Clang::A, MI, MBB, &RI);
 
       if (HLDead) {
