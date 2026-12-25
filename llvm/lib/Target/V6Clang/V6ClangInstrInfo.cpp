@@ -1695,7 +1695,7 @@ bool V6ClangInstrInfo::expandPostRAPseudo(MachineInstr &MI) const {
   case V6Clang::V6CLANG_CMP8_ZERO: {
     // O80: Zero-test for i8 with three liveness-driven shapes.
     //   src = A          → ORA A                  (1B / 4cc)
-    //   src ≠ A, A dead  → XRA A; CMP src         (2B / 8cc, O38 path)
+    //   src ≠ A, A dead  → XRA A; ORA src (CMP for Z-only branches)
     //   src ≠ A, A live  → INR src; DCR src       (2B / 16cc, A-preserving)
     // INR/DCR set Z/S/P/AC from src's original value and leave A and CY
     // untouched. All zero-test consumers (V6CLANG_BRCOND / V6CLANG_SELECT_CC)
@@ -1708,14 +1708,39 @@ bool V6ClangInstrInfo::expandPostRAPseudo(MachineInstr &MI) const {
       BuildMI(MBB, MI, DL, get(V6Clang::ORAr), V6Clang::A)
           .addReg(V6Clang::A).addReg(V6Clang::A);
     } else if (isRegDeadAtMI(V6Clang::A, MI, MBB, &RI)) {
-      // Shape 2: A dead → XRA A; CMP src (preserves O38 emission).
+      auto Branch = std::next(MI.getIterator());
+      while (Branch != MBB.instr_end() && !Branch->isBundled() &&
+             (Branch->isDebugInstr() || Branch->getOpcode() == V6Clang::MVIr ||
+              Branch->getOpcode() == V6Clang::LXI || Branch->getOpcode() == V6Clang::SHLD ||
+              Branch->getOpcode() == V6Clang::MOVrr) &&
+             !Branch->readsRegister(V6Clang::FLAGS, &RI) &&
+             !Branch->modifiesRegister(V6Clang::FLAGS, &RI))
+        ++Branch;
+      bool ZeroOnly = false;
+      if (Branch != MBB.instr_end() && !Branch->isBundled()) {
+        unsigned Op = Branch->getOpcode();
+        ZeroOnly = Op == V6Clang::JZ || Op == V6Clang::JNZ;
+        if (Op == V6Clang::V6CLANG_BRCOND) {
+          auto CC = Branch->getOperand(1).getImm();
+          ZeroOnly = CC == V6ClangCC::COND_Z || CC == V6ClangCC::COND_NZ;
+        }
+      }
+      if (ZeroOnly) {
+        auto Tail = std::next(Branch);
+        ZeroOnly = (Tail == MBB.instr_end() ||
+                    (Tail->getOpcode() == V6Clang::JMP &&
+                     std::next(Tail) == MBB.instr_end())) &&
+                   llvm::none_of(MBB.successors(), [](const MachineBasicBlock *Succ) {
+                     return Succ->isLiveIn(V6Clang::FLAGS);
+                   });
+      }
       MachineInstr *XraMI = BuildMI(MBB, MI, DL, get(V6Clang::XRAr), V6Clang::A)
         .addReg(V6Clang::A).addReg(V6Clang::A).getInstr();
       if (!isRegLiveBefore(MBB, XraMI->getIterator(), V6Clang::A, &RI))
-      markRegUsesUndef(XraMI, V6Clang::A);
-      BuildMI(MBB, MI, DL, get(V6Clang::CMPr))
-          .addReg(V6Clang::A)
-          .addReg(Src, getKillRegState(SrcKilled));
+        markRegUsesUndef(XraMI, V6Clang::A);
+      auto Test = ZeroOnly ? BuildMI(MBB, MI, DL, get(V6Clang::CMPr))
+                           : BuildMI(MBB, MI, DL, get(V6Clang::ORAr), V6Clang::A);
+      Test.addReg(V6Clang::A).addReg(Src, getKillRegState(SrcKilled));
     } else {
       // Shape 3: A live → INR src; DCR src (A-preserving zero-test).
       // Both INR/DCR are tied ($rd = $src). The kill flag belongs only

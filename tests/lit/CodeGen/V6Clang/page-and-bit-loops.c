@@ -1,4 +1,5 @@
 // RUN: clang -target i8080-unknown-v6clang -O2 -mllvm -verify-machineinstrs -S %s -o - | FileCheck %s
+// RUN: clang -target i8080-unknown-v6clang -Os -fwrapv -mllvm -verify-machineinstrs -S %s -o - | FileCheck %s --check-prefix=SIGN
 
 unsigned char stream[256];
 
@@ -72,6 +73,11 @@ static unsigned char next_bit(void) {
   return top;
 }
 
+// SIGN-LABEL: refill:
+// SIGN: ORA H
+// SIGN-NEXT: {{\.LLo61_[0-9]+}}:
+// SIGN-NEXT: LXI H, 0
+// SIGN-NEXT: JM
 // CHECK-LABEL: refill:
 // CHECK: SHLD [[TOTAL:[^+ ]+]]+1
 // CHECK: SHLD cursor

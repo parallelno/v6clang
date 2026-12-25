@@ -280,10 +280,12 @@ reload. Require an unshared patch and intervening copies that preserve HL.
 Keep the actual cursor store. Across 60 refills this saved another 2,400
 clocks, reaching 145 B / 98,172 clocks with checksum `0xCD14`.
 
-The separate 352-bit `refill` fixture matched six reference streams at
-`-O2`. At `-Os -fwrapv`, five disagreed even with both affected passes
-disabled. `XRA A; CMP H; JM` tests the sign of zero minus H, not H itself.
-An all-ones stream returned 7,984 instead of 61,776.
+For byte zero tests with A dead, `XRA A; CMP H` tests zero minus H. This
+preserves equality but can reverse the sign. Reserve that sequence for
+branches that consume only Z. `XRA A; ORA H` sets sign and parity from H
+itself at the same size and cost. The 352-bit `refill` fixture now matches
+all six reference streams at both `-O2` and `-Os` with `-fwrapv`, including
+61,776 for the all-ones stream.
 
 Keep `k_memset` as a speed control: its larger image buys a substantial cycle
 advantage. Do not trade that away simply to match another compiler's size.
