@@ -3,7 +3,6 @@
 ; O76 — V6CLANG_LOAD8_P per-shape redesign. Spot-checks for the priority-4
 ; sub-shapes:
 ;   case7_de_*  : addr=DE, A live → XCHG bypass (3B/16cc).
-;   case6a_bc_* : addr=BC, A live, SpareR available → SpareR-A (4B/32cc).
 ;   case6b_bc_* : addr=BC, A live, no spare → PSW-wrap fallback.
 ;
 ; Exhaustive shape coverage and cycle-count anchoring lives in
@@ -61,21 +60,13 @@ define void @case7_de_l(i16 %hl_keep, ptr %de_ptr, i8 %a_keep) {
   ret void
 }
 
-; case6a_bc_b — addr=BC, dst=B, A live, SpareR avail (D/E or another
-; non-{A,B} GR8 is dead at the load). Expect:
-;   MOV  spareR, A
-;   LDAX B
-;   MOV  B, A
-;   MOV  A, spareR
-; (4B / 32cc). No PSW envelope.
-;
-; CHECK-LABEL: case6a_bc_b:
-; CHECK:       MOV     [[T:[CDEHL]]], A
+; HL and DE stay live. Neither B nor C is spare until LDAX reads BC.
+; CHECK-LABEL: case6b_bc_b:
+; CHECK:       PUSH    PSW
 ; CHECK-NEXT:  LDAX    B
 ; CHECK-NEXT:  MOV     B, A
-; CHECK-NEXT:  MOV     A, [[T]]
-; CHECK-NOT:   PUSH    PSW
-define void @case6a_bc_b(i16 %hl_keep, i16 %de_keep, ptr %bc_ptr, i8 %a_keep) {
+; CHECK-NEXT:  POP     PSW
+define void @case6b_bc_b(i16 %hl_keep, i16 %de_keep, ptr %bc_ptr, i8 %a_keep) {
   %v = load i8, ptr %bc_ptr
   call void asm sideeffect "OUT 0xde", "{a},{b},r,r"(i8 %a_keep, i8 %v, i16 %hl_keep, i16 %de_keep)
   ret void

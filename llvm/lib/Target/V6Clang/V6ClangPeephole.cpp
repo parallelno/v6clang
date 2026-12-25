@@ -1476,6 +1476,11 @@ bool V6ClangPeephole::collapseMovChain(MachineBasicBlock &MBB) {
         if (isRegDeadAfter(MBB, J, X, TRI)) {
           auto Resume = std::next(J);
           Register Z = J->getOperand(0).getReg();
+          // Forwarding Y (or removing a round trip) extends its live range
+          // across intervening uses that previously killed it.
+          if (!YClobbered)
+            for (auto K = std::next(I); K != J; ++K)
+              K->clearRegisterKills(Y, TRI);
           if (!YClobbered && TRI->regsOverlap(Z, Y)) {
             // Round-trip: MOV X, Y ; ... ; MOV Y, X (Y unmodified).
             // Y already holds the value, so both copies are redundant.

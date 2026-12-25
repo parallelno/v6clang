@@ -1,6 +1,10 @@
 Feature 58 — O76: V6CLANG_LOAD8_P Per-Shape Redesign
 =================================================
 
+Phase 6 correction: the historical test_bc_b result below is invalid.
+Saving A into C before LDAX B changes the effective address. When DE and
+HL are live, use the PSW fallback (4B / 44cc), not the 32cc sequence.
+
 Goal
 ----
 Rewrite the priority-4 arm of `V6CLANG_LOAD8_P` (the i8 load-through-pointer

@@ -3373,17 +3373,18 @@ bool V6ClangInstrInfo::expandPostRAPseudo(MachineInstr &MI) const {
 
       if (ALive && AddrReg == V6Clang::DE) {
         // 7: XCHG bypass. 3B / 16cc, unconditional for any non-A dst.
-        BuildMI(MBB, MI, DL, get(V6Clang::XCHG));
+        MachineInstr *Swap = BuildMI(MBB, MI, DL, get(V6Clang::XCHG));
+        if ((DstReg == V6Clang::H || isRegDeadAtMI(V6Clang::H, MI, MBB, &RI)) &&
+            (DstReg == V6Clang::L || isRegDeadAtMI(V6Clang::L, MI, MBB, &RI)))
+          markXchgUseUndef(Swap, V6Clang::HL);
         BuildMI(MBB, MI, DL, get(V6Clang::MOVrM))
             .addReg(partnerOf(DstReg), RegState::Define);
         BuildMI(MBB, MI, DL, get(V6Clang::XCHG));
       } else if (ALive) {
         // 6a / 6b: addr=BC, A live. Try SpareR-A first (saves 12cc vs
-        // PSW-wrap, same byte count). Exclude A and DstReg — SpareR
-        // must survive the post-LDAX `MOV dst,A`.
-        Register SpareR = findDeadGR8AtMI(MI, MBB, &RI,
-                                          /*Exclude1=*/V6Clang::A,
-                                          /*Exclude2=*/DstReg);
+        // PSW-wrap, same byte count). Even a killed BC is needed by LDAX
+        // after saving A, and the save must survive the write to DstReg.
+        Register SpareR = findDeadGR8AtMI(MI, MBB, &RI, AddrReg, DstReg);
         if (SpareR) {
           // 6a: MOV spareR,A; LDAX; MOV dst,A; MOV A,spareR.
           BuildMI(MBB, MI, DL, get(V6Clang::MOVrr), SpareR).addReg(V6Clang::A);

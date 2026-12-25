@@ -1,0 +1,62 @@
+# Phase 6: data placement on the 8080
+
+Baseline `fed1e4c`. Distinguish compiler improvements from user-supplied
+alignment. The unmodified [fannkuch](../tests/benchmarks/src/fannkuch.c)
+still takes 24,196,364 clocks. Aligning only `perm` takes 17,142,216
+clocks but moves `__bss_end` up 439 bytes. Both return `0x10`.
+
+## P0 - Correct aligned aggregate accesses [implemented]
+
+Group `perm`, `perm1` and `count`, in that order, into one 256-aligned
+structure. Reproduce the wrong `0x00` result at `-O2`, compare the
+generated code with natural alignment and isolate the first wrong
+operation. Fix the responsible lowering or optimization, not the C
+algorithm. Add a regression and check both layouts at `-O0`, `-O1`,
+`-O2`, `-O3` and `-Os`. Keep the published benchmark unchanged.
+
+The failure was in post-RA byte loads, not alignment arithmetic. In the
+copy loop, `MOV B,A; LDAX B` overwrote the address high byte before
+reading it. Exclude both BC halves and the destination when saving A.
+Use PSW if no byte is available. Mark unused incoming HL on the DE load
+exchange, and clear intervening stale kills when forwarding MOV sources.
+The [machine regressions](../tests/lit/CodeGen/V6Clang/byte-pointer-load.ll)
+cover these cases. Both grouped layouts now pass machine verification
+and return `0x10` at all five levels. At `-O2` the aligned group takes
+18,257,320 clocks (290 ROM bytes), versus 24,619,724 (317 bytes) for
+the naturally aligned group. These are not the separate-array layouts.
+
+## P1 - Reduce register pressure
+
+Trace allocation and preservation around `ADD M` in `k_columns`.
+Measure neither, screen only, flags only and both aligned against
+174,224 / 161,936 / 209,040 / 159,888 net clocks respectively. Remove
+avoidable pair saves without losing live halves or condition flags.
+
+## P2 - Reduce padding
+
+Try placing page anchors before small fillers. Inspect maps for both
+gaps in `fannkuch`; preserve input alignment, section GC, BSS clearing
+and the existing packed-window guarantees. Compare ROM size, BSS end
+and startup clocks separately. Do not infer IR alignment from a map.
+
+## P3 - Identify placement candidates
+
+Rank eligible internal objects by hot indexed accesses, distinguishing
+page-relative opportunities from cheap pointer walks. Report estimates
+before changing layout. Prefer `perm` over `perm1` and `count`; use
+the two point kernels and `k_sort` as negative controls.
+
+## P4 - Automatic placement by default at -O2
+
+Enable speed-oriented placement at `-O2` with explicit overrides
+`-mv6clang-auto-page-placement` and `-mno-v6clang-auto-page-placement`.
+Compare combinations, not just individual arrays. Allow padding without
+an arbitrary budget when it improves execution time including startup.
+The complete program, buffers, stack and reserved regions must fit
+without overlap or wrap in `0x0000` through `0xFFFF`. Check final layout
+at link time and fall back to a valid compact layout if needed, without
+violating compiler assumptions or explicit user alignment.
+
+Validate checksums, net kernel clocks and whole-program costs against
+disabled and manually aligned layouts. Test near-capacity images and run
+the full benchmark matrix, lit and emulator regressions.

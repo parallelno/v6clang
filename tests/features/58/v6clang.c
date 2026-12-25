@@ -2,7 +2,7 @@
 //
 // Exercises the new priority-4 sub-shapes:
 //   - case7_de_b/c/h/l : addr=DE, dst=non-A, A live → XCHG bypass (3B/16cc)
-//   - case6a_bc_b      : addr=BC, dst=non-A, A live, SpareR avail → SpareR-A (4B/32cc)
+//   - case6b_bc_b      : addr=BC, A, DE and HL live → PSW wrap (4B/44cc)
 // Plus a control case that exercises the unchanged paths.
 //
 // All test functions take (de_ptr, hl_keep, a_keep) and pin:
