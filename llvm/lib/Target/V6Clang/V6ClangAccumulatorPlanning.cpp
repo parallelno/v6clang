@@ -182,6 +182,83 @@ static bool streamRecordStores(MachineBasicBlock &MBB, const TargetInstrInfo &TI
   return true;
 }
 
+static void formCursorDistance(MachineBasicBlock &Loop, Register Step,
+                               const TargetInstrInfo &TII) {
+  if (Loop.pred_size() != 2)
+    return;
+  MachineBasicBlock *Pre = *Loop.pred_begin();
+  if (Pre == &Loop)
+    Pre = *std::next(Loop.pred_begin());
+  if (Pre == &Loop || Pre->succ_size() != 1)
+    return;
+  SmallVector<MachineInstr *, 3> Ops;
+  for (MachineInstr &MI : *Pre) {
+    if (MI.isTerminator())
+      break;
+    if (!MI.isDebugInstr())
+      Ops.push_back(&MI);
+    if (Ops.size() > 3)
+      return;
+  }
+  if (Ops.size() != 3 || Ops[0]->getOpcode() != V6Clang::V6CLANG_SHL16_DAD ||
+      Ops[1]->getOpcode() != V6Clang::V6CLANG_SUB16 ||
+      Ops[2]->getOpcode() != V6Clang::V6CLANG_ADD16)
+    return;
+  auto &MRI = Loop.getParent()->getRegInfo();
+  for (MachineInstr *MI : Ops) {
+    if (!MI->getOperand(0).getReg().isVirtual() ||
+        llvm::any_of(MI->operands(), [](const MachineOperand &Op) {
+          return Op.isReg() && (Op.getSubReg() || Op.isUndef());
+        }))
+      return;
+  }
+  auto &Shift = *Ops[0];
+  auto &Sub = *Ops[1];
+  auto &Add = *Ops[2];
+  Register Index = Shift.getOperand(0).getReg();
+  Register Bound = Sub.getOperand(1).getReg();
+  Register Distance = Sub.getOperand(0).getReg();
+  Register Base = Add.getOperand(2).getReg();
+  Register Cursor = Add.getOperand(0).getReg();
+  auto FeedsLoop = [&](Register Reg) {
+    if (!MRI.hasOneNonDBGUse(Reg))
+      return false;
+    auto User = MRI.use_instr_nodbg_begin(Reg);
+    return User->isPHI() && User->getParent() == &Loop;
+  };
+  if (!Bound.isVirtual() || !Base.isVirtual() || !FeedsLoop(Distance) ||
+      !FeedsLoop(Cursor))
+    return;
+  auto *Limit = MRI.getVRegDef(Bound);
+  auto *Start = MRI.getVRegDef(Base);
+  if (!Limit || !Start || Limit->getOpcode() != V6Clang::LXI ||
+      Start->getOpcode() != V6Clang::LXI)
+    return;
+  const MachineOperand &Last = Limit->getOperand(1);
+  const MachineOperand &Addr = Start->getOperand(1);
+  if (Shift.getOperand(1).getReg() != Step || Shift.getOperand(2).getImm() != 1 ||
+      !Last.isImm() || Last.getTargetFlags() || !isUInt<15>(Last.getImm()) ||
+      !Addr.isGlobal() || Addr.getTargetFlags() || Addr.getOffset() ||
+      Addr.getGlobal()->getAddressSpace() != 0 ||
+      Sub.getOperand(2).getReg() != Index || Add.getOperand(1).getReg() != Index ||
+      std::distance(MRI.use_nodbg_begin(Index), MRI.use_nodbg_end()) != 2 ||
+      !Add.registerDefIsDead(V6Clang::FLAGS) || !Add.registerDefIsDead(V6Clang::A))
+    return;
+
+  Register Mid = MRI.createVirtualRegister(&V6Clang::GR16RegClass);
+  auto DL = Add.getDebugLoc();
+  BuildMI(*Pre, Add, DL, TII.get(V6Clang::V6CLANG_DAD), Mid)
+      .addReg(Base).addReg(Step);
+  BuildMI(*Pre, Add, DL, TII.get(V6Clang::V6CLANG_DAD), Cursor)
+      .addReg(Mid).addReg(Step);
+  BuildMI(*Pre, Add, DL, TII.get(V6Clang::V6CLANG_RSUB16_ADDR), Distance)
+      .addReg(Cursor).addGlobalAddress(Addr.getGlobal(), Last.getImm());
+  MRI.clearKillFlags(Step);
+  MRI.markUsesInDebugValueAsUndef(Index);
+  for (MachineInstr *MI : Ops)
+    MI->eraseFromParent();
+}
+
 // SUB16 ends with SBB and a flag-preserving MOV. In a distance loop,
 // schedule it after the independent store and pointer advance so its
 // borrow can replace the compare without keeping the old distance live.
@@ -218,6 +295,7 @@ static bool foldDistanceBranch(MachineBasicBlock &MBB, MachineInstr &Br,
   }
   if (!Sub || !Sub->getOperand(0).getReg().isVirtual())
     return false;
+  formCursorDistance(MBB, Br.getOperand(1).getReg(), TII);
   MBB.splice(Br.getIterator(), &MBB, Sub->getIterator());
   Sub->clearRegisterDeads(V6Clang::FLAGS);
   BuildMI(MBB, Br, Br.getDebugLoc(), TII.get(V6Clang::V6CLANG_BRCOND))

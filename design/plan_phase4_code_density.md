@@ -1,0 +1,165 @@
+# Phase 4: Smaller 8080 sequences without slower loops
+
+## Terms and dependencies
+
+A **cursor** is the address of the current element. A **stride** is the
+increment in bytes. **Distance** is the unsigned byte offset from the cursor
+to the last legal element, inclusive of zero. A **preheader** is the block
+that initializes these values before control enters a loop. A **patch** is
+a spill stored in the immediate operand of a later instruction.
+
+```mermaid
+flowchart LR
+    Bounds[Loop bounds and stride proofs] --> Init[Cursor and distance initialization]
+    Init --> Select[8080 instruction selection]
+    Select --> RA[Register allocation]
+    RA --> Spill[Spills and patched reloads]
+    Spill --> ROM[Linked ROM]
+    Costs[Instruction sizes and clocks] --> Select
+    ROM --> Check[Emulator checksum and clocks]
+    Empty[Same ROM with main returning immediately] --> Check
+```
+
+The [timing model](../docs/V6ClangInstructionTimings.md) prices candidate
+sequences. The [benchmark runner](../tests/benchmarks/run_benchmarks.py)
+measures the linked result. It subtracts each image's own startup and shutdown,
+then subtracts `k_none` for that compiler and mode. Reported bytes are the
+extra ROM footprint, including data and padding, not just instruction bytes.
+
+## 4A: Loop setup
+
+Start with [k_sieve](../tests/benchmarks/src/x80cc_kernels.c#L110). Its fill
+writes 1,024 bytes. Its scan counts primes and marks multiples starting at
+`j = 2*i` while `j < 1024`. V6CLANG inlines it into `main`; x80cc jumps from
+`_main` to the sieve routine. Compare those executed paths, not unused labels.
+
+### Measurements
+
+The [published results](../tests/benchmarks/results.md) use V6CLANG `-O2`
+and x80cc `-O3 --target=test`. Both compiler transformations reproduced the
+assembly measurements on v6emul `38094e6`. The combined compiler ROM was
+byte-identical to the combined assembly probe.
+All runs returned `HL = 0x00AC` (172). The reassembled control matched the
+compiler ROM byte for byte, including the packed entry point and BSS layout.
+
+| Variant | ROM bytes | Raw clocks | Extra bytes | Adjusted clocks |
+|---|---:|---:|---:|---:|
+| Before 4A / assembly control | 161 | 451,928 | 126 | 284,676 |
+| Cursor-derived distance only | 136 | 435,632 | 101 | 268,380 |
+| Cursor plus fill countdown | 130 | 435,032 | 95 | 267,780 |
+| x80cc reference | 340 | n/a | 96 | 291,188 |
+
+The runner independently confirmed the control and combined result after
+startup removal: 284,688 and 267,792 clocks. `k_none` costs 35 bytes and 12
+clocks for V6CLANG. The intermediate row uses the measured raw delta with the
+same BSS length and startup path. The combined target saves 31 bytes and
+16,896 clocks relative to V6CLANG. Keep the benchmark source unchanged.
+
+### Compiler results
+
+The [accumulator planner](../llvm/lib/Target/V6Clang/V6ClangAccumulatorPlanning.cpp)
+follows hoisted `LXI` definitions and replaces the shared doubled index only
+when both results feed loop PHIs. The [post-RA expansion](../llvm/lib/Target/V6Clang/V6ClangInstrInfo.cpp)
+emits the relocated subtraction and selects a spare byte for eligible fills.
+The fill optimization also reduced `k_memset` from 91 to 79 bytes and from
+32,268 to 31,328 clocks. No other benchmark row changed. The 20-kernel
+geometric mean fell from 0.848x to 0.844x.
+
+At both `-O2` and `-Os`, the full 1,024-byte sieve buffer matched a host
+reference. Separate offset fills preserved the surrounding bytes at lengths
+0, 8, 64, 300, 1024, 1027, 2040, 2048 and 2056 in both modes. The existing
+size-mode unrolling restriction remains in effect.
+
+### 4A.1: Derive distance from the cursor
+
+Both compilers already advance the cursor and subtract the stride in the
+marking loop. The opportunity is before it. V6CLANG computes `2*i`, patches
+two reloads with that value, and saves and restores the stride through a
+third patch and a stack round trip. x80cc keeps the doubled index in DE and
+uses immediate bytes for the bound, but still saves the cursor on the stack.
+
+At the existing guarded entry, BC holds `i`. Set HL to `base + 2*i` and
+compute DE as `(base + limit - 1) - HL`. The base cancels in 16-bit arithmetic.
+For a relocatable base, extract both bytes **after** adding the offset. The
+measured replacement for the setup between the guard and first store is:
+
+```asm
+LXI H, flags
+DAD B
+DAD B
+MVI A, <(flags+1023)
+SUB L
+MOV E, A
+MVI A, >(flags+1023)
+SBB H
+MOV D, A
+```
+
+BC remains intact. `MOV` and `MVI` preserve the borrow from `SUB` to `SBB`.
+The first store still uses HL; the existing distance update and `JNC` remain
+unchanged. Setup falls from 38 bytes / 244 clocks to 13 bytes / 76 clocks.
+The 97 primes below 512 enter this path, explaining `97 * 168 = 16,296`
+clocks saved. The outer guard still skips marking for larger primes.
+
+1. Start at the [distance initialization](../llvm/lib/Target/V6Clang/V6ClangLoopPointerInduction.cpp#L238).
+   Trace the paired preheader values through SelectionDAG and pre-RA MIR.
+   Preserve the existing initial-bound and non-wrapping step proofs. Check
+   whether IR simplification would cancel the shared cursor before selection.
+2. Prefer a paired lowering before allocation if independent selection keeps
+   both the index and cursor live. Require the same base, byte units, a
+   representable constant last-element relocation, and a cheap cursor recipe.
+   Model A and FLAGS clobbers and output/stride interference. Do not match
+   specific register names, patch numbers, array names or sieve constants.
+3. Reject unsupported address spaces, lost pointer provenance, unknown bounds,
+   extra uses requiring the original index, or a non-profitable sequence.
+   Do not introduce an out-of-object `inbounds` GEP or infer ordering from a
+   wrapped address. Never remove patch stores by assuming they are private.
+4. Test relocated bases crossing a page, low-byte borrow and no borrow, first
+   and last valid starts, zero-trip guards, and a final distance equal to the
+   stride. Include negative cases for different bases and live clobbers.
+
+### 4A.2: Count unrolled groups
+
+V6CLANG compares both address bytes against the end of the fill. x80cc uses
+a split countdown. Here the exact trip count after unrolling fits one byte.
+Use `MVI C,128` before the group and `DCR C; JNZ fill` after it. Preserve all
+eight `MOV M,B; INX H` pairs and the final pointer. C is overwritten by
+`LXI B,2` before its next use in this example.
+
+The old exit check costs 24 clocks per group plus four high-byte checks.
+The new path costs eight clocks once and 20 per group. This saves six bytes
+and `128 * 4 + 4 * 24 - 8 = 600` clocks **on top of** 4A.1.
+
+Review the existing countdown logic in the loop induction pass first. Require
+an exact positive group count, unchanged remainder handling, and a free byte
+without live pair aliases. Preserve live-out flags or decline. Test 1, 128,
+255 and 256 groups (zero encoding only for a proved 256 iterations), plus
+zero trips, 257 groups, partial groups and register pressure. Reject changes
+that add spills or change the number or order of visible accesses.
+
+## Later batches
+
+| Batch | Investigation | Gate before implementation |
+|---|---|---|
+| 4B | Compare accumulator moves, masks and flag reuse in `k_bits`, `k_carry_mask`, `k_bitreader` | Show a repeated sequence and prove flag compatibility, including live carry across joins. |
+| 4C | Look for duplicated tails and repeated materialization in `k_strings` and shared programs | Include new branches, relocation bytes and execution frequency in the cost. |
+
+Keep `k_memset` as a speed control: its larger image buys a substantial cycle
+advantage. Do not trade that away simply to match another compiler's size.
+No new comparison kernels, workload changes or stack-pointer streaming.
+
+## Acceptance
+
+- Implement 4A.1 and 4A.2 independently. Compare each to its immediate control
+  and the combined build to [the baseline](../tests/benchmarks/results.md).
+- Add preheader and loop tests with `-verify-machineinstrs` at `-O2` and
+  `-Os`. Check emitted relocations and executable behavior, not label numbers.
+  Compare the entire marked buffer against a reference in isolated tests;
+  the count alone cannot detect every incorrect write.
+- Rebuild the mirrored backend. Run focused lit tests, the full non-benchmark
+  suites and the complete benchmark matrix with the fixed emulator. Track
+  the existing Windows `debug-v6asm-mixed.test` failure separately.
+- Require unchanged checksums, smaller code and no slowdown on the target
+  path. Investigate every regression individually, including `-O1`, shared
+  programs and decompression. Keep the 20-kernel cycle ratio at or below
+  0.848x; do not use a rounded mean to hide regressions.

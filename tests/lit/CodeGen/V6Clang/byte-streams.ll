@@ -37,10 +37,14 @@ exit:
 ; CHECK-LABEL: offset_fill:
 ; CHECK: LXI H, a+100
 ; CHECK: MVI [[FILL:[BCDE]]], 7
+; CHECK: MVI [[COUNT:[BCDE]]], 0x4b
+; CHECK: [[GROUP:\.LBB[0-9_]+]]:
 ; CHECK-COUNT-4: MOV M, [[FILL]]
 ; CHECK-NEXT: INX H
-; CHECK-NOT: MVI M
-; CHECK: a+400
+; CHECK-NEXT: DCR [[COUNT]]
+; CHECK-NEXT: JNZ [[GROUP]]
+; CHECK-NOT: a+400
+; CHECK: RET
 define void @offset_fill() {
 entry:
   br label %loop
@@ -50,6 +54,46 @@ loop:
   store i8 7, ptr %p
   %next = add i16 %i, 1
   %done = icmp eq i16 %next, 400
+  br i1 %done, label %exit, label %loop
+exit:
+  ret void
+}
+
+@wide = dso_local global [2056 x i8] zeroinitializer
+
+; CHECK-LABEL: full_counter:
+; CHECK: MVI [[FULL:[BCDE]]], 0
+; CHECK-COUNT-8: MOV M,
+; CHECK: DCR [[FULL]]
+; CHECK-NEXT: JNZ
+define void @full_counter() {
+entry:
+  br label %loop
+loop:
+  %index = phi i16 [0, %entry], [%next, %loop]
+  %addr = getelementptr i8, ptr @wide, i16 %index
+  store i8 7, ptr %addr
+  %next = add i16 %index, 1
+  %done = icmp eq i16 %next, 2048
+  br i1 %done, label %exit, label %loop
+exit:
+  ret void
+}
+
+; CHECK-LABEL: too_many_groups:
+; CHECK-COUNT-8: MOV M,
+; CHECK-NOT: DCR
+; CHECK: wide+2056
+; CHECK: wide+2056
+define void @too_many_groups() {
+entry:
+  br label %loop
+loop:
+  %index = phi i16 [0, %entry], [%next, %loop]
+  %addr = getelementptr i8, ptr @wide, i16 %index
+  store i8 7, ptr %addr
+  %next = add i16 %index, 1
+  %done = icmp eq i16 %next, 2056
   br i1 %done, label %exit, label %loop
 exit:
   ret void

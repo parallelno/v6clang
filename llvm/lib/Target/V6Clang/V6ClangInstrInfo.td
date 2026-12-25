@@ -912,6 +912,10 @@ def V6CLANG_DCX16 : V6ClangPseudo<(outs GR16:$dst), (ins GR16:$src, i8imm:$count
   let Constraints = "$dst = $src";
 }
 
+let Defs = [A, FLAGS], hasSideEffects = 0 in
+def V6CLANG_RSUB16_ADDR : V6ClangPseudo<(outs GR16:$dst), (ins GR16:$src, imm16:$end),
+    "# RSUB16_ADDR $dst, $src, $end", []>;
+
 let hasSideEffects = 0 in
 def V6CLANG_PAGE_ADDR : V6ClangPseudo<(outs GR16:$dst), (ins GR8:$lo, imm8:$page),
     "# PAGE_ADDR $dst, $lo, $page", []>;

@@ -789,7 +789,7 @@ static void unrollByteStream(MachineInstr &First, const TargetRegisterInfo &RI) 
 }
 
 static unsigned getFillFactor(MachineInstr &Store, MachineBasicBlock &Pre,
-                              const TargetRegisterInfo &RI) {
+                              const TargetRegisterInfo &RI, unsigned &Groups) {
   auto &Body = *Store.getParent();
   auto It = Body.getFirstNonDebugInstr();
   if (It == Body.end() || &*It != &Store || ++It == Body.end() ||
@@ -818,8 +818,11 @@ static unsigned getFillFactor(MachineInstr &Store, MachineBasicBlock &Pre,
         MI.getPreInstrSymbol() || MI.getOperand(1).getTargetFlags())
       return 1;
     uint64_t Bytes = uint64_t(End.getOffset()) - MI.getOperand(1).getOffset();
-    if (Bytes >= 64 && Bytes <= 65535)
-      return Bytes % 8 == 0 ? 8 : Bytes % 4 == 0 ? 4 : 1;
+    if (Bytes >= 64 && Bytes <= 65535) {
+      unsigned Factor = Bytes % 8 == 0 ? 8 : Bytes % 4 == 0 ? 4 : 1;
+      Groups = Bytes / Factor;
+      return Factor;
+    }
     return 1;
   }
   return 1;
@@ -1465,6 +1468,23 @@ bool V6ClangInstrInfo::expandPostRAPseudo(MachineInstr &MI) const {
         .addReg(V6Clang::A).addReg(RhsHi);
     BuildMI(MBB, MI, DL, get(V6Clang::MOVrr), DstHi).addReg(V6Clang::A);
 
+    MI.eraseFromParent();
+    return true;
+  }
+
+  case V6Clang::V6CLANG_RSUB16_ADDR: {
+    const MachineOperand &End = MI.getOperand(2);
+    for (unsigned Half : {V6Clang::sub_lo, V6Clang::sub_hi}) {
+      bool Low = Half == V6Clang::sub_lo;
+      Register Src = RI.getSubReg(MI.getOperand(1).getReg(), Half);
+      Register Dst = RI.getSubReg(MI.getOperand(0).getReg(), Half);
+      BuildMI(MBB, MI, DL, get(V6Clang::MVIr), V6Clang::A)
+          .addGlobalAddress(End.getGlobal(), End.getOffset(),
+                            Low ? V6ClangII::MO_LO8 : V6ClangII::MO_HI8);
+      BuildMI(MBB, MI, DL, get(Low ? V6Clang::SUBr : V6Clang::SBBr), V6Clang::A)
+          .addReg(V6Clang::A).addReg(Src);
+      BuildMI(MBB, MI, DL, get(V6Clang::MOVrr), Dst).addReg(V6Clang::A);
+    }
     MI.eraseFromParent();
     return true;
   }
@@ -3486,7 +3506,8 @@ bool V6ClangInstrInfo::expandPostRAPseudo(MachineInstr &MI) const {
     if (AddrReg == V6Clang::HL) {
       // Row 1: direct.  2B / 12cc.
       auto *Pre = streamPreheader(MI);
-      unsigned Factor = Pre ? getFillFactor(MI, *Pre, RI) : 1;
+      unsigned Groups = 0;
+      unsigned Factor = Pre ? getFillFactor(MI, *Pre, RI, Groups) : 1;
       Register ValueReg;
       if (Factor > 1) {
         ValueReg = findDeadGR8AtMI(MI, MBB, &RI, V6Clang::HL);
@@ -3494,6 +3515,29 @@ bool V6ClangInstrInfo::expandPostRAPseudo(MachineInstr &MI) const {
           BuildMI(*Pre, Pre->getFirstTerminator(), DL, get(V6Clang::MVIr), ValueReg)
               .addImm(Imm);
           MBB.addLiveIn(ValueReg);
+        }
+        auto Br = MBB.getFirstTerminator();
+        if (Groups && Groups <= 256 && !Br->getPreInstrSymbol() &&
+            !Br->getPostInstrSymbol() && !Br->isBundled() &&
+            Br->registerDefIsDead(V6Clang::FLAGS) &&
+            Br->registerDefIsDead(V6Clang::A) &&
+            llvm::none_of(MBB.successors(), [](MachineBasicBlock *Succ) {
+              return Succ->isLiveIn(V6Clang::FLAGS);
+            })) {
+          if (Register Count = findDeadGR8AtMI(MI, MBB, &RI, V6Clang::HL,
+                                               ValueReg)) {
+            BuildMI(*Pre, Pre->getFirstTerminator(), DL, get(V6Clang::MVIr), Count)
+                .addImm(Groups & 255);
+            MBB.addLiveIn(Count);
+            MBB.sortUniqueLiveIns();
+            BuildMI(MBB, Br, Br->getDebugLoc(), get(V6Clang::DCRr), Count)
+                .addReg(Count);
+            bool LoopOnTaken = Br->getOperand(3).getMBB() == &MBB;
+            BuildMI(MBB, Br, Br->getDebugLoc(),
+                    get(LoopOnTaken ? V6Clang::JNZ : V6Clang::JZ))
+                .addMBB(Br->getOperand(3).getMBB());
+            Br->eraseFromParent();
+          }
         }
       }
       for (unsigned I = 0; I < Factor; ++I) {
