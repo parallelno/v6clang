@@ -130,9 +130,10 @@ private:
   static bool isValuePreservingAccOp(const MachineInstr &MI);
 
   /// Run the transfer function over MBB starting from `In`; returns the
-  /// out-state.  When `Transform` is true, redundant MOVrr/MVIr are erased.
+  /// out-state. When transforming, record the destinations of erased loads.
+  using RemovedDefs = SmallVector<std::pair<MachineBasicBlock *, Register>, 16>;
   StateMap transfer(MachineBasicBlock &MBB, const StateMap &In,
-                    bool Transform, bool &Changed);
+                    RemovedDefs *Removed = nullptr);
 
   /// Meet (intersection) of two states into `A`.  Returns true if A changed.
   static bool meetInto(StateMap &A, const StateMap &B);
@@ -265,8 +266,8 @@ static bool forwardPatchSlots(MachineBasicBlock &MBB,
 }
 
 StateMap V6ClangRegValueForwarding::transfer(MachineBasicBlock &MBB,
-                                         const StateMap &In, bool Transform,
-                                         bool &Changed) {
+                                            const StateMap &In,
+                                            RemovedDefs *Removed) {
   StateMap S = In;
   for (MachineInstr &MI : llvm::make_early_inc_range(MBB)) {
     if (MI.isDebugInstr())
@@ -282,10 +283,10 @@ StateMap V6ClangRegValueForwarding::transfer(MachineBasicBlock &MBB,
       ValState Cd = getCanon(S, Rd);
       if (Cd == Cs) {
         // Rd already holds Rs's value — the move is a no-op.
-        if (Transform) {
+        if (Removed) {
           LLVM_DEBUG(dbgs() << "  erase redundant " << MI);
+          Removed->emplace_back(&MBB, Rd);
           MI.eraseFromParent();
-          Changed = true;
         }
         continue; // state unchanged
       }
@@ -305,10 +306,10 @@ StateMap V6ClangRegValueForwarding::transfer(MachineBasicBlock &MBB,
       int64_t Imm = MI.getOperand(1).getImm();
       ValState Cd = getCanon(S, Rd);
       if (Cd.K == ValState::Const && Cd.C == Imm) {
-        if (Transform) {
+        if (Removed) {
           LLVM_DEBUG(dbgs() << "  erase redundant " << MI);
+          Removed->emplace_back(&MBB, Rd);
           MI.eraseFromParent();
-          Changed = true;
         }
         continue; // state unchanged
       }
@@ -470,8 +471,7 @@ bool V6ClangRegValueForwarding::runOnMachineFunction(MachineFunction &MF) {
       }
     }
 
-    bool Dummy = false;
-    StateMap Out = transfer(*MBB, In, /*Transform=*/false, Dummy);
+    StateMap Out = transfer(*MBB, In);
 
     unsigned N = MBB->getNumber();
     bool WasComputed = Computed.lookup(N);
@@ -487,15 +487,24 @@ bool V6ClangRegValueForwarding::runOnMachineFunction(MachineFunction &MF) {
   }
 
   // Final transform pass: erase redundant moves using the converged In states.
-  for (MachineBasicBlock &MBB : MF) {
-    const StateMap &In = InState[MBB.getNumber()];
-    bool BlockChanged = false;
-    transfer(MBB, In, /*Transform=*/true, BlockChanged);
-    if (BlockChanged) {
-      // Removing a reload extends the old value past its former kill.
-      recomputeLivenessFlags(MBB);
-      Changed = true;
+  RemovedDefs Removed;
+  for (MachineBasicBlock &MBB : MF)
+    transfer(MBB, InState[MBB.getNumber()], &Removed);
+  Changed |= !Removed.empty();
+  while (!Removed.empty() && MF.getRegInfo().tracksLiveness()) {
+    auto [Block, Reg] = Removed.pop_back_val();
+    LivePhysRegs Live;
+    computeLiveIns(Live, *Block);
+    auto CoversReg = [this, Byte = Reg](const auto &LI) {
+      return TRI->regsOverlap(Byte, LI.PhysReg);
+    };
+    if (Live.contains(Reg) && !llvm::any_of(Block->liveins(), CoversReg)) {
+      Block->addLiveIn(Reg);
+      Block->sortUniqueLiveIns();
+      for (auto *Pred : Block->predecessors())
+        Removed.emplace_back(Pred, Reg);
     }
+    recomputeLivenessFlags(*Block);
   }
 
   if (!MF.getFunction().hasOptNone()) {

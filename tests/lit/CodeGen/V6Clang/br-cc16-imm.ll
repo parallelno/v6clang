@@ -1,4 +1,4 @@
-; RUN: llc -march=v6clang -O2 < %s | FileCheck %s
+; RUN: llc -march=v6clang -O2 -verify-machineinstrs < %s | FileCheck %s
 
 ; Test that NE comparison against a global+offset uses MVI+CMP, not LXI+MOV+CMP.
 define void @ne_imm_global(ptr %p) {

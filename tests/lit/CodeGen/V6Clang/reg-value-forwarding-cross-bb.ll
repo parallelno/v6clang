@@ -1,4 +1,4 @@
-; RUN: llc -march=v6clang < %s | FileCheck %s
+; RUN: llc -march=v6clang -verify-machineinstrs < %s | FileCheck %s
 ; RUN: llc -march=v6clang --v6clang-disable-reg-value-forwarding < %s | FileCheck %s --check-prefix=OFF
 
 ; O92: unified cross-BB physical-register value forwarding.

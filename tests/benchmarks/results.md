@@ -86,7 +86,7 @@ Full ROM includes packed data. Executable code includes startup and linked routi
 |---|---|---:|---:|---:|---|
 | LZ4 RAM-disk unpacker | V6CLANG | 36,025 B | 631 B | 7,119,936 | PASS |
 | LZ4 RAM-disk unpacker | x80cc | 35,981 B | 585 B | 7,415,772 | PASS |
-| Fixed-point JPEG renderer | V6CLANG | 4,707 B | 3,063 B | 75,366,460 | PASS |
+| Fixed-point JPEG renderer | V6CLANG | 4,696 B | 3,052 B | 75,366,460 | PASS |
 | Fixed-point JPEG renderer | x80cc | 5,346 B | 3,700 B | 91,712,924 | PASS |
 
 ## Reproducing

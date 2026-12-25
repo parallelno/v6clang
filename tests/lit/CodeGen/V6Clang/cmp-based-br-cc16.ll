@@ -1,4 +1,4 @@
-; RUN: llc -march=v6clang -O2 < %s | FileCheck %s
+; RUN: llc -march=v6clang -O2 -verify-machineinstrs < %s | FileCheck %s
 
 ; Test that 16-bit NE comparison uses CMP-based sequence, not XOR.
 define void @ne_branch(i16 %a, i16 %b) {

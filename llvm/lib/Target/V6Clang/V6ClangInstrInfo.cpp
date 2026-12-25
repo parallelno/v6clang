@@ -5,6 +5,7 @@
 //===----------------------------------------------------------------------===//
 
 #include "V6ClangInstrInfo.h"
+#include "llvm/CodeGen/LivePhysRegs.h"
 #include "V6Clang.h"
 #include "V6ClangISelLowering.h"
 #include "V6ClangInstrCost.h"
@@ -273,6 +274,8 @@ bool V6ClangInstrInfo::analyzeBranch(MachineBasicBlock &MBB,
 
     // Handle JMP (unconditional branch).
     if (isUncondBranch(I->getOpcode())) {
+      if (!I->getOperand(0).isMBB())
+        return true;
       UnCondBrIter = I;
 
       if (!TBB) {
@@ -286,6 +289,8 @@ bool V6ClangInstrInfo::analyzeBranch(MachineBasicBlock &MBB,
 
     // Handle Jcc (conditional branch).
     if (isCondBranch(I->getOpcode())) {
+      if (!I->getOperand(0).isMBB())
+        return true;
       V6ClangCC::CondCode CC = getCondFromJcc(I->getOpcode());
 
       if (!TBB) {
@@ -1904,6 +1909,8 @@ bool V6ClangInstrInfo::expandPostRAPseudo(MachineInstr &MI) const {
         CompareHiMBB->addSuccessor(FallthroughMBB);
       }
 
+      if (MBB.getParent()->getRegInfo().tracksLiveness())
+        recomputeLiveIns(*CompareHiMBB);
       // MI was already erased by the pop_back loop above.
       return true;
     }
@@ -2130,6 +2137,8 @@ bool V6ClangInstrInfo::expandPostRAPseudo(MachineInstr &MI) const {
       CompareHiMBB->addSuccessor(FallthroughMBB);
     }
 
+    if (MBB.getParent()->getRegInfo().tracksLiveness())
+      recomputeLiveIns(*CompareHiMBB);
     // MI was already erased by the pop_back loop above.
     return true;
   }
