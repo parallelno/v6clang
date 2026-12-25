@@ -862,13 +862,32 @@ bool V6ClangInstrInfo::expandPostRAPseudo(MachineInstr &MI) const {
     Register Hi = MI.getOperand(2).getReg();
     MCRegister DstLo = RI.getSubReg(Dst, V6Clang::sub_lo);
     MCRegister DstHi = RI.getSubReg(Dst, V6Clang::sub_hi);
-    // Copy hi first in case DstLo == Hi (avoids clobbering).
-    if (Hi != DstHi || MI.getOperand(2).isUndef())
-      BuildMI(MBB, MI, DL, get(V6Clang::MOVrr), DstHi)
-          .addReg(Hi, getUndefRegState(MI.getOperand(2).isUndef()));
-    if (Lo != DstLo || MI.getOperand(1).isUndef())
-      BuildMI(MBB, MI, DL, get(V6Clang::MOVrr), DstLo)
-          .addReg(Lo, getUndefRegState(MI.getOperand(1).isUndef()));
+    // These are parallel copies. In particular, building DE from D,E
+    // must swap them, not copy E into both halves.
+    auto Copy = [&](Register To, Register From, bool Undef = false) {
+      if (To != From || Undef)
+        BuildMI(MBB, MI, DL, get(V6Clang::MOVrr), To)
+            .addReg(From, getUndefRegState(Undef));
+    };
+    bool LoUndef = MI.getOperand(1).isUndef();
+    bool HiUndef = MI.getOperand(2).isUndef();
+    if (Lo == DstHi && !LoUndef) {
+      bool Swap = Hi == DstLo && !HiUndef;
+      bool SaveA = Swap && !isRegDeadAfter(MBB, MI.getIterator(), V6Clang::A, &RI);
+      if (SaveA)
+        BuildMI(MBB, MI, DL, get(V6Clang::PUSH)).addReg(V6Clang::PSW);
+      if (Swap) {
+        Copy(V6Clang::A, Hi);
+        Hi = V6Clang::A;
+      }
+      Copy(DstLo, Lo);
+      Copy(DstHi, Hi, HiUndef);
+      if (SaveA)
+        BuildMI(MBB, MI, DL, get(V6Clang::POP), V6Clang::PSW);
+    } else {
+      Copy(DstHi, Hi, HiUndef);
+      Copy(DstLo, Lo, LoUndef);
+    }
     MI.eraseFromParent();
     return true;
   }

@@ -62,6 +62,7 @@ Every libcall the V6CLANG backend can emit:
 | `__v6clang_mul_u8` | `u16(u16,u8)` | Word times unsigned byte, low 16 bits |
 | `__v6clang_mul_s8` | `u16(u16,i8)` | Word times signed byte, low 16 bits |
 | `__udivhi3`       | `u16(u16,u16)`                         | unsigned div               |
+| `__v6clang_udiv_small` | `u16(u16,u16)` | Unsigned quotient only; requires divisor 1..128. Four steps per branch for speed, one for size. |
 | `__umodhi3`       | `u16(u16,u16)`                         | unsigned mod               |
 | `__divhi3`        | `i16(i16,i16)`                         | signed div (truncated)     |
 | `__modhi3`        | `i16(i16,i16)`                         | signed mod (C99)           |

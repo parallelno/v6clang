@@ -12,7 +12,8 @@ target triple = "i8080-unknown-v6clang"
 @perm = internal unnamed_addr global [7 x i8] zeroinitializer, align 1
 
 ; CHECK-LABEL: swap_loop:
-; CHECK:       PUSH    PSW
+; CHECK:       MOV     E, M
+; CHECK-NEXT:  PUSH    PSW
 ; CHECK-NEXT:  LDAX    B
 ; CHECK-NEXT:  MOV     D, A
 ; CHECK-NEXT:  MOV     A, E
@@ -20,7 +21,8 @@ target triple = "i8080-unknown-v6clang"
 ; CHECK-NEXT:  POP     PSW
 ;
 ; DISABLED-LABEL: swap_loop:
-; DISABLED:       PUSH    PSW
+; DISABLED:       MOV     E, M
+; DISABLED-NEXT:  PUSH    PSW
 ; DISABLED-NEXT:  LDAX    B
 ; DISABLED-NEXT:  MOV     D, A
 ; DISABLED-NEXT:  POP     PSW

@@ -417,6 +417,58 @@ static bool mergeCounters(BasicBlock &BB) {
   return false;
 }
 
+static bool isSmallDivisor(Value *V, const DataLayout &DL) {
+  if (auto *Ext = dyn_cast<ZExtInst>(V))
+    V = Ext->getOperand(0);
+  ConstantRange Range = computeConstantRange(V, false);
+  if (!Range.contains(APInt::getZero(Range.getBitWidth())) &&
+      Range.getUnsignedMax().ule(128))
+    return true;
+  Value *Base;
+  if (V->getType()->getIntegerBitWidth() >= 8 &&
+      match(V, m_Add(m_Value(Base), m_One())) &&
+      computeKnownBits(Base, DL).getMaxValue().ult(128))
+    return true;
+
+  // The biased period starts in [1,M] and either increments or resets
+  // to one at M. Generic range analysis widens this cyclic PHI to full.
+  auto *Phi = dyn_cast<PHINode>(V);
+  if (!Phi || !Phi->getType()->isIntegerTy(8) ||
+      Phi->getNumIncomingValues() != 2)
+    return false;
+  unsigned Init = isa<ConstantInt>(Phi->getIncomingValue(0)) ? 0 : 1;
+  auto *Start = dyn_cast<ConstantInt>(Phi->getIncomingValue(Init));
+  ConstantInt *Limit;
+  ICmpInst::Predicate Pred;
+  return Start && !Start->isZero() &&
+         match(Phi->getIncomingValue(1 - Init),
+               m_Select(m_ICmp(Pred, m_Specific(Phi), m_ConstantInt(Limit)),
+                        m_One(), m_Add(m_Specific(Phi), m_One()))) &&
+         Pred == ICmpInst::ICMP_EQ && Limit->getZExtValue() <= 128 &&
+         Start->getZExtValue() <= Limit->getZExtValue();
+}
+
+static bool narrowDivisor(BinaryOperator &Div) {
+  if (Div.getOpcode() != Instruction::UDiv || !Div.getType()->isIntegerTy(16))
+    return false;
+  Value *N = Div.getOperand(0), *D = Div.getOperand(1);
+  if (isa<Constant>(D) || !isSmallDivisor(D, Div.getModule()->getDataLayout()))
+    return false;
+  for (User *U : N->users())
+    if (match(U, m_URem(m_Specific(N), m_Specific(D))))
+      return false;
+  auto *Helper = Div.getModule()->getFunction("__v6clang_udiv_small");
+  Type *Ty = Div.getType();
+  if (!Helper || !Helper->hasFnAttribute("v6clang-rt-helper") ||
+      Helper->getFunctionType() != FunctionType::get(Ty, {Ty, Ty}, false))
+    return false;
+  IRBuilder<> B(&Div);
+  Div.replaceAllUsesWith(
+      B.CreateCall(Helper, {B.CreateFreeze(N), B.CreateFreeze(D)}));
+  Div.eraseFromParent();
+  return true;
+}
+
 static bool narrowMultiplier(BinaryOperator &Mul) {
   if (Mul.getOpcode() != Instruction::Mul || !Mul.getType()->isIntegerTy(16) ||
       isa<Constant>(Mul.getOperand(0)) || isa<Constant>(Mul.getOperand(1)))
@@ -519,12 +571,14 @@ bool V6ClangTypeNarrowing::runOnFunction(Function &F) {
   for (ZExtInst *ZExt : ZExts)
     Changed |= tryNarrowZext(ZExt);
 
-  if (!F.hasOptSize() && !F.hasOptNone())
+  if (!F.hasOptNone())
     for (BasicBlock &BB : F) {
-      Changed |= mergeCounters(BB);
+      if (!F.hasOptSize())
+        Changed |= mergeCounters(BB);
       for (Instruction &I : make_early_inc_range(BB))
         if (auto *BO = dyn_cast<BinaryOperator>(&I))
-          Changed |= narrowMultiplier(*BO);
+          Changed |=
+              narrowDivisor(*BO) || (!F.hasOptSize() && narrowMultiplier(*BO));
     }
 
   return Changed;

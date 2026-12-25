@@ -195,6 +195,9 @@ public:
   }
 
   void addIRPasses() override {
+    // LSR otherwise expands periodic remainders into quotient/multiply pairs.
+    if (getOptLevel() != CodeGenOptLevel::None)
+      addPass(createV6ClangLoopArithmeticPass());
     TargetPassConfig::addIRPasses();
     addPass(createV6ClangLoopPointerInductionPass());
     addPass(createV6ClangTypeNarrowingPass());

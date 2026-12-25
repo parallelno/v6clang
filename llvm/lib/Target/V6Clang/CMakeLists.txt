@@ -33,6 +33,7 @@ add_llvm_target(V6ClangCodeGen
   V6ClangLoadImmCombine.cpp
   V6ClangLoadStoreOpt.cpp
   V6ClangLoopPointerInduction.cpp
+  V6ClangLoopArithmetic.cpp
   V6ClangMCInstLower.cpp
   V6ClangPeephole.cpp
   V6ClangRedundantFlagElim.cpp

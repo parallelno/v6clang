@@ -189,6 +189,26 @@ V6CLANG_RT unsigned __mulhi3(unsigned a, unsigned b) {
     );
 }
 
+/* HL / DE, quotient in HL. For 1 <= DE <= 128 the trial remainder
+ * 2*r + bit always fits in A. DAD H leaves bit zero clear for INR L. */
+#define V6CLANG_DIV_STEP "DAD H\n\tRAL\n\tCMP E\n\tJC 2f\n\tSUB E\n\tINR L\n2:\n\t"
+V6CLANG_RT unsigned __v6clang_udiv_small(unsigned a, unsigned b) {
+    __asm__ volatile (
+        "XRA A\n\t"
+#ifdef __OPTIMIZE_SIZE__
+        "MVI B,16\n1:\n\t"
+#else
+        "MVI B,4\n1:\n\t"
+        V6CLANG_DIV_STEP
+        V6CLANG_DIV_STEP
+        V6CLANG_DIV_STEP
+#endif
+        V6CLANG_DIV_STEP
+        "DCR B\n\tJNZ 1b\n\tRET\n\t"
+    );
+}
+#undef V6CLANG_DIV_STEP
+
 /* ------------------------------------------------------------------
  * __v6clang_udivmod16_body — internal divmod kernel.
  *

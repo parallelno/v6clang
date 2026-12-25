@@ -46,13 +46,13 @@ Subtracted `k_none` image sizes: V6CLANG -O2: 35 B, x80cc -O3: 436 B.
 
 | Kernel | V6CLANG -O2 bytes / cycles | x80cc -O3 bytes / cycles | V6/x80 -O3 | Expected HL |
 |---|---:|---:|---:|---:|
-| k_sum | 31 B / 32,848 | 26 B / 15,272 | 2.15x | `0x4E84` |
+| k_sum | 23 B / 15,260 | 26 B / 15,272 | 1.00x | `0x4E84` |
 | k_fill | 31 B / 24,636 | 36 B / 30,840 | 0.80x | `0x7F80` |
 | k_bytes | 51 B / 21,308 | 60 B / 22,036 | 0.97x | `0x005A` |
 | k_crc | 52 B / 38,008 | 46 B / 42,680 | 0.89x | `0x0000` |
 | k_sort | 190 B / 154,396 | 213 B / 179,472 | 0.86x | `0x06A0` |
 | k_sieve | 95 B / 267,780 | 96 B / 291,188 | 0.92x | `0x00AC` |
-| k_muldiv | 237 B / 592,852 | 503 B / 213,452 | 2.78x | `0xE5E1` |
+| k_muldiv | 119 B / 99,144 | 503 B / 213,452 | 0.46x | `0xE5E1` |
 | k_struct | 95 B / 8,136 | 134 B / 11,692 | 0.70x | `0xFF90` |
 | k_calls | 45 B / 24,656 | 0 B / folded | - | `0x27B6` |
 | k_memset | 79 B / 31,328 | 55 B / 52,056 | 0.60x | `0x0855` |
@@ -78,7 +78,7 @@ Subtracted `k_none` image sizes: V6CLANG -O2: 35 B, x80cc -O3: 436 B.
 | k_lut_shared | 542 B / 127,012 | 69 B / 133,252 | 0.95x | `0xF6D0` |
 | k_lut_mixed | 286 B / 119,360 | 73 B / 150,492 | 0.79x | `0xF900` |
 
-**Geometric mean V6CLANG -O2 / x80cc -O3: 0.870x** across 30 kernels timed on both compilers (excluding compile-time-folded results).
+**Geometric mean V6CLANG -O2 / x80cc -O3: 0.799x** across 30 kernels timed on both compilers (excluding compile-time-folded results).
 
 ## Decompression workloads
 

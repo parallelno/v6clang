@@ -6,6 +6,7 @@
 --- |
   define i8 @copy_byte() { ret i8 0 }
   define i8 @load_via_de() { ret i8 0 }
+  define i16 @swap_with_live_a() { ret i16 0 }
 ...
 # A is live across the copy. BC dies at the load, not before it.
 # CHECK-LABEL: name: copy_byte
@@ -36,6 +37,22 @@ body: |
     liveins: $a, $de
     $l = V6CLANG_LOAD8_P $de
     RET implicit $a, implicit $l, implicit-def $sp, implicit $sp
+...
+
+# CHECK-LABEL: name: swap_with_live_a
+# CHECK: PUSH $psw
+# CHECK-NEXT: $a = MOVrr $e
+# CHECK-NEXT: $e = MOVrr $d
+# CHECK-NEXT: $d = MOVrr $a
+# CHECK-NEXT: $psw = POP
+---
+name: swap_with_live_a
+tracksRegLiveness: true
+body: |
+  bb.0:
+    liveins: $a, $de
+    $de = V6CLANG_BUILD_PAIR $d, $e
+    RET implicit $a, implicit $de, implicit-def $sp, implicit $sp
 ...
 
 ;--- save.mir

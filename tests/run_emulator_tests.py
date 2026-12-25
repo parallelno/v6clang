@@ -7,6 +7,46 @@ from benchmarks.run_benchmarks import V6CLANG_CLANG, run_checked, run_kernel_rom
 
 
 CASES = {
+    "arithmetic_periods": (0, """
+        volatile unsigned trace[99];
+        static const unsigned expected[] = {%s};
+        static const unsigned wrapped[] = {%s};
+        __attribute__((noinline)) void fill(void) {
+            for (unsigned i = 157; i < 256; ++i)
+                trace[i-157] = i*i / (i %% 10 + 1);
+        }
+        int main(void) {
+            volatile unsigned sum = 0;
+            for (unsigned i = 1; i < 100; ++i)
+                sum += i * i / (i %% 7 + 1);
+            if (sum != 0xe5e1) return 1;
+            fill();
+            for (unsigned j = 0; j < 99; ++j)
+                if (trace[j] != expected[j]) return 2;
+            for (unsigned i = 230; i < 275; ++i)
+                trace[i-230] = (unsigned char)i %% 3;
+            for (unsigned j = 0; j < 45; ++j)
+                if (trace[j] != wrapped[j]) return 3;
+            return 0;
+        }
+    """ % (
+        ",".join(str(i*i // (i%10 + 1)) for i in range(157, 256)),
+        ",".join(str((i & 255) % 3) for i in range(230, 275)))),
+    "small_divisor": (0, """
+        __attribute__((noinline)) unsigned divide(unsigned n, unsigned d) {
+            return n / ((d & 127) + 1);
+        }
+        __attribute__((noinline)) unsigned wide(unsigned n, unsigned d) {
+            return n / ((d & 255) + 1);
+        }
+        int main(void) {
+            if (divide(65535, 0) != 65535 || divide(65535, 127) != 511 ||
+                divide(32768, 126) != 258 || divide(65025, 9) != 6502) return 1;
+            if (wide(65535, 128) != 508 || wide(65535, 254) != 257 ||
+                wide(65535, 255) != 255) return 2;
+            return __udivhi3(42, 0) != 65535 || __umodhi3(42, 0) != 0;
+        }
+    """),
     "page_windows": (0, """
         typedef unsigned char byte;
         struct Record { byte a, b; unsigned x, y; };
@@ -81,6 +121,27 @@ CASES = {
             for (int i = 1; i <= 200; ++i)
                 total += i;
             return total;
+        }
+    """),
+    "guarded_period": (0, """
+        volatile unsigned trace[45];
+        __attribute__((noinline)) unsigned run(unsigned n) {
+            volatile unsigned sum = 0;
+            for (unsigned i = 0; i < n; ++i)
+                sum += i % 3 + 1;
+            return sum;
+        }
+        int main(void) {
+            if (run(0) || run(1) != 1 || run(11) != 21) return 1;
+            volatile unsigned sum = 0;
+            for (unsigned i = 210; i < 255; ++i)
+                sum += i;
+            if (sum != 10440) return 2;
+            for (unsigned i = 210; i < 255; ++i)
+                trace[i-210] = (i % 3 + 1) + (i & 7);
+            for (unsigned i = 0; i < 45; ++i)
+                if (trace[i] != 1 + (i % 3) + ((i + 2) & 7)) return 3;
+            return 0;
         }
     """),
     "page_offsets": (0, """

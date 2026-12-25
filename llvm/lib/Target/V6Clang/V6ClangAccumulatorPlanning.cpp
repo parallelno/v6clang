@@ -745,6 +745,106 @@ static bool planPageUpdate(MachineBasicBlock &MBB, MachineRegisterInfo &MRI) {
   return false;
 }
 
+// Carry a zero-extended byte IV in BC/DE. LHLD, DAD and SHLD then leave
+// the exclusive bound in A undisturbed for the entire loop.
+static bool planWordSum(MachineBasicBlock &BB, MachineRegisterInfo &MRI,
+                        const TargetInstrInfo &TII) {
+  if (!MRI.isSSA() || !BB.isSuccessor(&BB) || BB.pred_size() != 2 ||
+      BB.succ_size() != 2 || BB.getParent()->getFunction().hasOptNone())
+    return false;
+  SmallVector<MachineInstr *, 7> Body;
+  for (auto &MI : BB) {
+    if (MI.isTerminator())
+      break;
+    if (!MI.isDebugInstr())
+      Body.push_back(&MI);
+  }
+  auto Br = BB.getFirstTerminator();
+  if (Body.size() != 7 || Br == BB.end() ||
+      Br->getOpcode() != V6Clang::V6CLANG_BRCOND ||
+      llvm::any_of(BB.successors(),
+                   [](MachineBasicBlock *Succ) {
+                     return Succ->isLiveIn(V6Clang::FLAGS);
+                   }) ||
+      Br->getOperand(1).getImm() != (Br->getOperand(0).getMBB() == &BB
+                                         ? V6ClangCC::COND_NZ
+                                         : V6ClangCC::COND_Z))
+    return false;
+  for (auto I = std::next(Br); I != BB.end(); ++I)
+    if (!I->isDebugInstr() && I->getOpcode() != V6Clang::JMP)
+      return false;
+  auto *Phi = Body[0], *Pair = Body[1], *Load = Body[2], *Add = Body[3],
+       *Store = Body[4], *Inc = Body[5], *Cmp = Body[6];
+  if (Pair->getOpcode() == V6Clang::V6CLANG_LOAD16_G)
+    std::swap(Pair, Load);
+  if (!Phi->isPHI() || Phi->getNumOperands() != 5 ||
+      Pair->getOpcode() != V6Clang::V6CLANG_BUILD_PAIR ||
+      Load->getOpcode() != V6Clang::V6CLANG_LOAD16_G ||
+      Add->getOpcode() != V6Clang::V6CLANG_ADD16 ||
+      !Add->registerDefIsDead(V6Clang::A) ||
+      Store->getOpcode() != V6Clang::V6CLANG_STORE16_G ||
+      !Load->getOperand(1).isIdenticalTo(Store->getOperand(1)) ||
+      Inc->getOpcode() != V6Clang::INRr || Cmp->getOpcode() != V6Clang::CPI ||
+      !Cmp->getOperand(1).isImm() || Cmp->getOperand(1).getTargetFlags())
+    return false;
+  unsigned Entry = Phi->getOperand(2).getMBB() == &BB ? 3 : 1;
+  auto *Pre = Phi->getOperand(Entry + 1).getMBB();
+  auto Imm = [&](const MachineOperand &Op) -> int {
+    auto *Def = Op.getReg().isVirtual() ? MRI.getVRegDef(Op.getReg()) : nullptr;
+    if (!Def || Def->getOpcode() != V6Clang::MVIr || Op.getSubReg() ||
+        !Def->getOperand(1).isImm() || Def->getOperand(1).getTargetFlags())
+      return -1;
+    return uint8_t(Def->getOperand(1).getImm());
+  };
+  int Start = Imm(Phi->getOperand(Entry));
+  unsigned Limit = uint8_t(Cmp->getOperand(1).getImm());
+  Register IV = Phi->getOperand(0).getReg(), Next = Inc->getOperand(0).getReg();
+  Register Word = Pair->getOperand(0).getReg(),
+           Value = Load->getOperand(0).getReg();
+  Register Sum = Add->getOperand(0).getReg();
+  if (Pre->succ_size() != 1 || Start < 0 || unsigned(Start) >= Limit ||
+      Imm(Pair->getOperand(2)) != 0 || Pair->getOperand(1).getReg() != IV ||
+      Inc->getOperand(1).getReg() != IV ||
+      Cmp->getOperand(0).getReg() != Next ||
+      Phi->getOperand(4 - Entry).getReg() != Next ||
+      std::distance(MRI.use_begin(IV), MRI.use_end()) != 2 ||
+      std::distance(MRI.use_begin(Next), MRI.use_end()) != 2 ||
+      !MRI.hasOneUse(Word) || !MRI.hasOneUse(Value) || !MRI.hasOneUse(Sum) ||
+      !Add->readsRegister(Word) || !Add->readsRegister(Value) ||
+      Store->getOperand(0).getReg() != Sum)
+    return false;
+  auto DL = Phi->getDebugLoc();
+  auto Init = MRI.createVirtualRegister(&V6Clang::GR16IdxRegClass);
+  auto Bound = MRI.createVirtualRegister(&V6Clang::AccRegClass);
+  auto Step = MRI.createVirtualRegister(&V6Clang::GR16IdxRegClass);
+  auto Low = MRI.createVirtualRegister(&V6Clang::GR8RegClass);
+  MRI.setRegClass(Word, &V6Clang::GR16IdxRegClass);
+  MRI.setRegClass(Value, &V6Clang::GR16PtrRegClass);
+  MRI.setRegClass(Sum, &V6Clang::GR16PtrRegClass);
+  BuildMI(*Pre, Pre->getFirstTerminator(), DL, TII.get(V6Clang::LXI), Init)
+      .addImm(Start);
+  BuildMI(*Pre, Pre->getFirstTerminator(), DL, TII.get(V6Clang::MVIr), Bound)
+      .addImm(Limit);
+  BuildMI(BB, *Phi, DL, TII.get(TargetOpcode::PHI), Word)
+      .addReg(Init)
+      .addMBB(Pre)
+      .addReg(Step)
+      .addMBB(&BB);
+  BuildMI(BB, *Add, Add->getDebugLoc(), TII.get(V6Clang::V6CLANG_DAD), Sum)
+      .addReg(Value)
+      .addReg(Word);
+  BuildMI(BB, *Inc, Inc->getDebugLoc(), TII.get(V6Clang::INX), Step)
+      .addReg(Word);
+  BuildMI(BB, *Cmp, Cmp->getDebugLoc(), TII.get(TargetOpcode::COPY), Low)
+      .addReg(Step, 0, V6Clang::sub_lo);
+  BuildMI(BB, *Cmp, Cmp->getDebugLoc(), TII.get(V6Clang::CMPr))
+      .addReg(Bound)
+      .addReg(Low);
+  for (auto *MI : {Phi, Pair, Add, Inc, Cmp})
+    MI->eraseFromParent();
+  return true;
+}
+
 bool V6ClangAccumulatorPlanning::runOnMachineFunction(MachineFunction &MF) {
   if (DisableAccPlanning)
     return false;
@@ -752,6 +852,7 @@ bool V6ClangAccumulatorPlanning::runOnMachineFunction(MachineFunction &MF) {
   bool Changed = false;
   const auto &TII = *MF.getSubtarget().getInstrInfo();
   for (MachineBasicBlock &MBB : MF) {
+    Changed |= planWordSum(MBB, MF.getRegInfo(), TII);
     Changed |= streamRecordStores(MBB, TII);
     Changed |= advanceWordUpdates(MBB, TII);
     Changed |= reuseDoubleZero(MBB, MF.getRegInfo());

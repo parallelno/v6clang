@@ -1,8 +1,41 @@
 # Closing the volatile sum and unsigned arithmetic gaps
 
-Status: investigation and measured prototypes, not implemented. Baseline
-`fed1e4c`. Do not change the [benchmark source](../tests/benchmarks/src/x80cc_kernels.c),
+Status: P1–P4 implemented and measured against `601dbba`. Original investigation
+baseline: `fed1e4c`. Do not change the [benchmark source](../tests/benchmarks/src/x80cc_kernels.c),
 its volatile accesses, or its expected checksums.
+
+## Implementation results
+
+Measurements from the non-recursive fixture at `-O2`, with each stage
+enabled cumulatively. The tables below this section describe the original
+investigation and hand-written prototypes, not the final generated code.
+
+| Stage | Kernel | Net bytes | Clocks | HL |
+|---|---|---:|---:|---|
+| P1 pair IV and invariant bound | `k_sum` | 23 | 15,260 | `0x4E84` |
+| P2 biased period | `k_muldiv` | 190 | 295,036 | `0xE5E1` |
+| P3 bounded divider | `k_muldiv` | 179 | 114,460 | `0xE5E1` |
+| P4 square recurrence and dead truncation removal | `k_muldiv` | 119 | 99,144 | `0xE5E1` |
+
+[Accumulator planning](../llvm/lib/Target/V6Clang/V6ClangAccumulatorPlanning.cpp)
+retains the original memory operations. The compact loop meets the gate
+without unrolling. [Loop arithmetic](../llvm/lib/Target/V6Clang/V6ClangLoopArithmetic.cpp)
+runs before LSR, restricting recurrences to single-block loops with at least
+eight known trips and no wrap among the values consumed. The first version
+of P4 used 143 bytes / 105,620 clocks: removing a dead truncation left by
+P2 let LSR discard the redundant original counter.
+
+[Type narrowing](../llvm/lib/Target/V6Clang/V6ClangTypeNarrowing.cpp) proves
+the divisor range after LSR. The final arithmetic loop calls only
+`__v6clang_udiv_small`. Emulator batches checked all 65,536 dividends for
+every divisor from 1 to 128 against host division at `-O2`, and all
+dividends for 1, 3, 7, 127 and 128 at `-Os`. The generic helper still
+returns quotient `0xffff` and remainder zero for division by zero.
+
+The guarded period regression also exposed a parallel-copy bug in
+`V6CLANG_BUILD_PAIR`: building DE from low D and high E overwrote D
+before reading it. Expansion now orders overlapping copies and uses A
+for a true swap, preserving it when live.
 
 ## 1. Reproduced baseline
 
