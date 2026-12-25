@@ -36,6 +36,7 @@
 
 #include "V6Clang.h"
 #include "MCTargetDesc/V6ClangMCTargetDesc.h"
+#include "V6ClangInstrInfo.h"
 #include "llvm/ADT/DenseMap.h"
 #include "llvm/ADT/SmallSet.h"
 #include "llvm/CodeGen/LivePhysRegs.h"
@@ -304,6 +305,7 @@ static bool reuseIncomingCarry(MachineBasicBlock &Join, const TargetInstrInfo &T
   SmallVector<MachineInstr *, 8> Remove;
   MachineInstr *Marker = nullptr;
   MachineInstr *Shift = nullptr;
+  MachineInstr *RefillCopy = nullptr;
   for (MachineBasicBlock *Pred : Join.predecessors()) {
     auto End = Pred->getFirstTerminator();
     bool Conditional = Pred->succ_size() == 2;
@@ -351,11 +353,12 @@ static bool reuseIncomingCarry(MachineBasicBlock &Join, const TargetInstrInfo &T
       if (!Move(*Start, Input, V6Clang::A) || Marker->getOpcode() != V6Clang::ORI ||
           Marker->getOperand(2).getTargetFlags() || Marker->getOperand(2).getImm() != 1)
         return false;
+      RefillCopy = &*Start;
     }
     for (unsigned Count = 0; Count < 4; ++Count)
       Remove.push_back(&*Extract++);
   }
-  if (!Marker || !Shift)
+  if (!Marker || !Shift || !RefillCopy)
     return false;
   BuildMI(*Marker->getParent(), *Marker, Marker->getDebugLoc(), TII.get(V6Clang::INRr), V6Clang::A)
       .addReg(V6Clang::A).addReg(V6Clang::FLAGS, RegState::Implicit);
@@ -372,6 +375,32 @@ static bool reuseIncomingCarry(MachineBasicBlock &Join, const TargetInstrInfo &T
   recomputeLivenessFlags(Join);
   for (auto *Pred : Join.predecessors())
     recomputeLivenessFlags(*Pred);
+
+  auto PlainCopy = [&](const MachineInstr &Copy) {
+    return Plain(Copy) && !Copy.getFlags() && Copy.getNumOperands() == 2 &&
+           !Copy.getOperand(1).isUndef();
+  };
+  if (PlainCopy(*RefillCopy) && RefillCopy->getOperand(0).isDead()) {
+    auto *Refill = RefillCopy->getParent();
+    RefillCopy->eraseFromParent();
+    recomputeLivenessFlags(*Refill);
+  }
+
+  auto *Fast = Shift->getParent();
+  auto Copy = std::prev(Shift->getIterator());
+  if (Copy != Fast->instr_begin() && PlainCopy(*Copy) && Copy->getOperand(1).isKill()) {
+    auto Load = std::prev(Copy);
+    if (Load->getOpcode() == V6Clang::MVIr && !Load->isBundled() &&
+        !Load->getFlags() && !Load->getPostInstrSymbol() && Load->getNumOperands() == 2 &&
+        Load->getOperand(0).getReg() == Copy->getOperand(1).getReg() &&
+        Load->getOperand(1).isImm() &&
+        (!Load->getPreInstrSymbol() ||
+         Load->getOperand(1).getTargetFlags() == V6ClangII::MO_PATCH_IMM)) {
+      Load->getOperand(0).setReg(V6Clang::A);
+      Copy->eraseFromParent();
+      recomputeLivenessFlags(*Fast);
+    }
+  }
   return true;
 }
 

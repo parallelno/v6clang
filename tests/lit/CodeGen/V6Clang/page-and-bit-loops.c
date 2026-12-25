@@ -4,11 +4,17 @@ unsigned char stream[256];
 
 // CHECK-LABEL: read_stream:
 // CHECK-NOT: RLC
-// CHECK: ADD{{[ \t]+}}A
-// CHECK-NEXT: STA
+// CHECK: STA [[STATE:[^+ ]+]]+1
+// CHECK-NOT: RLC
+// CHECK: [[STATE]]:
+// CHECK-NEXT: MVI A, 0
+// CHECK-NEXT: ADD{{[ \t]+}}A
+// CHECK-NEXT: STA [[STATE]]+1
 // CHECK-NEXT: JNZ
-// CHECK: ADD{{[ \t]+}}A
+// CHECK: LDAX D
+// CHECK-NEXT: ADD{{[ \t]+}}A
 // CHECK-NEXT: INR{{[ \t]+}}A
+// CHECK-NEXT: STA [[STATE]]+1
 // CHECK-NOT: RLC
 // CHECK-NOT: MOV D, B
 // CHECK: JNC [[SKIP:\.LBB[0-9_]+]]

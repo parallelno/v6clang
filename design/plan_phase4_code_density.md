@@ -199,6 +199,19 @@ the saving is `384 * 24 = 9,216` clocks. The combined build reduced
 `fib_crc` from 158 to 150 bytes and 53,272 to 44,056 clocks in all three
 reported V6CLANG modes. No other benchmark rows changed beyond `k_strings`.
 
+## 4D: Remove copies exposed by carry reuse
+
+After the carry rewrite, the normal path can load the state directly into
+A instead of using `MVI E,0; MOV A,E`. Retarget the existing `MVI` only when
+the copy is the last use of the temporary. Its patch label and immediate
+remain in place, so both `STA label+1` stores still update the same byte.
+On refill, `LDAX D; MOV E,A; ADD A` loses the move only if E is dead.
+
+For `k_bitreader`, 512 normal steps and 64 refills each save one eight-clock
+move. The emulator measured 102 to 100 bytes and 77,724 to 73,116 clocks
+with checksum `0x159E`. Six streams matched the host reference at `-O2` and
+`-Os`. The 20-kernel cycle ratio fell from 0.835x to 0.832x.
+
 Keep `k_memset` as a speed control: its larger image buys a substantial cycle
 advantage. Do not trade that away simply to match another compiler's size.
 No new comparison kernels, workload changes or stack-pointer streaming.
