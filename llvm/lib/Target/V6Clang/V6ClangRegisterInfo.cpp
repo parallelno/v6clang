@@ -222,12 +222,12 @@ bool V6ClangRegisterInfo::eliminateFrameIndex(MachineBasicBlock::iterator II,
       Register SrcReg = MI.getOperand(0).getReg();
       bool IsKill = MI.getOperand(0).isKill();
       if (SrcReg == V6Clang::HL) {
-        // SHLD __v6clang_ss+offset (16cc, 3B)
+        // SHLD __v6clang_ss+offset (20cc, 3B)
         BuildMI(MBB, II, DL, TII.get(V6Clang::SHLD))
             .addReg(V6Clang::HL)
             .addGlobalAddress(GV, StaticOffset);
       } else if (SrcReg == V6Clang::DE) {
-        // XCHG; SHLD addr; XCHG (24cc, 5B)
+        // XCHG; SHLD addr; XCHG (28cc, 5B)
         // O42: skip trailing XCHG only when BOTH HL is dead AND DE is killed.
         // XCHG swaps both registers, so skipping it corrupts whichever is
         // still live: DE (if not killed) or HL (if not dead).
@@ -242,7 +242,7 @@ bool V6ClangRegisterInfo::eliminateFrameIndex(MachineBasicBlock::iterator II,
         // BC: PUSH HL; LXI HL, addr; MOV M, C; INX HL; MOV M, B; POP HL
         MCRegister SrcLo = getSubReg(SrcReg, V6Clang::sub_lo);
         MCRegister SrcHi = getSubReg(SrcReg, V6Clang::sub_hi);
-        // O42: when HL is dead, use MOV L,C; MOV H,B; SHLD addr (5B, 32cc)
+        // O42: when HL is dead, use MOV L,C; MOV H,B; SHLD addr (5B, 36cc)
         bool HLDead = isPairDeadAfterMI(V6Clang::HL, MI, MBB, this);
         if (HLDead) {
           BuildMI(MBB, II, DL, TII.get(V6Clang::MOVrr))
@@ -274,12 +274,12 @@ bool V6ClangRegisterInfo::eliminateFrameIndex(MachineBasicBlock::iterator II,
     if (Opc == V6Clang::V6CLANG_RELOAD16) {
       Register DstReg = MI.getOperand(0).getReg();
       if (DstReg == V6Clang::HL) {
-        // LHLD __v6clang_ss+offset (16cc, 3B)
+        // LHLD __v6clang_ss+offset (20cc, 3B)
         BuildMI(MBB, II, DL, TII.get(V6Clang::LHLD), V6Clang::HL)
             .addGlobalAddress(GV, StaticOffset);
       } else if (DstReg == V6Clang::DE) {
-        // O42: when HL is dead, use LHLD addr; XCHG (4B, 20cc)
-        // instead of XCHG; LHLD addr; XCHG (5B, 24cc)
+        // O42: when HL is dead, use LHLD addr; XCHG (4B, 24cc)
+        // instead of XCHG; LHLD addr; XCHG (5B, 28cc)
         // Check H and L independently: pair query stops at first def of
         // either half, so is too conservative when only one half is live.
         bool HLDead = isRegDeadAfterMI(V6Clang::H, MI, MBB, this) &&
@@ -291,7 +291,7 @@ bool V6ClangRegisterInfo::eliminateFrameIndex(MachineBasicBlock::iterator II,
               BuildMI(MBB, II, DL, TII.get(V6Clang::XCHG)).getInstr();
           markXchgUseUndef(XchgMI, V6Clang::DE);
         } else {
-          // XCHG; LHLD addr; XCHG (24cc, 5B)
+          // XCHG; LHLD addr; XCHG (28cc, 5B)
           MachineInstr *FirstXchg =
               BuildMI(MBB, II, DL, TII.get(V6Clang::XCHG)).getInstr();
           markXchgUseUndef(FirstXchg, V6Clang::DE);
@@ -303,7 +303,7 @@ bool V6ClangRegisterInfo::eliminateFrameIndex(MachineBasicBlock::iterator II,
         // BC: PUSH HL; LXI HL, addr; MOV C, M; INX HL; MOV B, M; POP HL
         MCRegister DstLo = getSubReg(DstReg, V6Clang::sub_lo);
         MCRegister DstHi = getSubReg(DstReg, V6Clang::sub_hi);
-        // O42: when HL is dead, use LHLD addr; MOV C,L; MOV B,H (5B, 30cc)
+        // O42: when HL is dead, use LHLD addr; MOV C,L; MOV B,H (5B, 36cc)
         // Check H and L independently: pair query stops at first def of
         // either half, so is too conservative when only one half is live.
         bool HLDead = isRegDeadAfterMI(V6Clang::H, MI, MBB, this) &&
@@ -339,7 +339,7 @@ bool V6ClangRegisterInfo::eliminateFrameIndex(MachineBasicBlock::iterator II,
     if (Opc == V6Clang::V6CLANG_LOAD8_FI) {
       Register DstReg = MI.getOperand(0).getReg();
       if (DstReg == V6Clang::A) {
-        // LDA __v6clang_ss+offset (13cc, 3B)
+        // LDA __v6clang_ss+offset (16cc, 3B)
         BuildMI(MBB, II, DL, TII.get(V6Clang::LDA), V6Clang::A)
             .addGlobalAddress(GV, StaticOffset);
       } else {
@@ -356,7 +356,7 @@ bool V6ClangRegisterInfo::eliminateFrameIndex(MachineBasicBlock::iterator II,
     if (Opc == V6Clang::V6CLANG_LOAD16_FI) {
       Register DstReg = MI.getOperand(0).getReg();
       if (DstReg == V6Clang::HL) {
-        // LHLD __v6clang_ss+offset (16cc, 3B)
+        // LHLD __v6clang_ss+offset (20cc, 3B)
         BuildMI(MBB, II, DL, TII.get(V6Clang::LHLD), V6Clang::HL)
             .addGlobalAddress(GV, StaticOffset);
       } else {
@@ -380,7 +380,7 @@ bool V6ClangRegisterInfo::eliminateFrameIndex(MachineBasicBlock::iterator II,
       Register SrcReg = MI.getOperand(0).getReg();
       bool IsKill = MI.getOperand(0).isKill();
       if (SrcReg == V6Clang::A) {
-        // STA __v6clang_ss+offset (13cc, 3B)
+        // STA __v6clang_ss+offset (16cc, 3B)
         BuildMI(MBB, II, DL, TII.get(V6Clang::STA))
             .addReg(V6Clang::A, getKillRegState(IsKill))
             .addGlobalAddress(GV, StaticOffset);

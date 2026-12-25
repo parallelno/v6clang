@@ -1290,8 +1290,8 @@ bool V6ClangInstrInfo::expandPostRAPseudo(MachineInstr &MI) const {
       return true;
     }
 
-    // DE = DE + DE. Preserve HL with XCHG; DAD H; XCHG (18cc, 3B),
-    // instead of the general A-byte chain (24cc, 6B). The second XCHG
+    // DE = DE + DE. Preserve HL with XCHG; DAD H; XCHG (20cc, 3B),
+    // instead of the general A-byte chain (40cc, 6B). The second XCHG
     // restores old HL; if it was undef, mark the XCHG implicit reads as
     // undef for the MIR verifier.
     if (DstReg == V6Clang::DE && LhsReg == V6Clang::DE && RhsReg == V6Clang::DE) {

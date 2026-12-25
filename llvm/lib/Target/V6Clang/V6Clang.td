@@ -11,8 +11,8 @@ include "llvm/Target/Target.td"
 //===----------------------------------------------------------------------===//
 
 include "V6ClangRegisterInfo.td"
-include "V6ClangSchedule.td"
 include "V6ClangInstrInfo.td"
+include "V6ClangSchedule.td"
 include "V6ClangCallingConv.td"
 
 //===----------------------------------------------------------------------===//

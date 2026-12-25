@@ -36,6 +36,7 @@
 
 #include "V6Clang.h"
 #include "V6ClangInstrInfo.h"
+#include "V6ClangInstrCost.h"
 #include "V6ClangMachineFunctionInfo.h"
 #include "V6ClangSpillExpand.h"
 #include "MCTargetDesc/V6ClangMCTargetDesc.h"
@@ -66,29 +67,34 @@ namespace {
 
 /// Per-reload cycle saving when the reload is rewritten as a patched
 /// `LXI <DstReg>, 0` (i16) or `MVI <DstReg>, 0` (i8).
-///
-/// Values mirror the O61 design doc "Reloads" table:
-/// design/future_plans/O61_spill_in_reload_immediate.md
-///
-/// The i8 table uses V6CLANG's real classical-reload baseline (HL-routed
-/// for non-A r8) rather than the design doc's A-routed assumption —
-/// see plan_O61_spill_in_reload_immediate_stage4.md §1.
-static int deltaForReload(unsigned DstReg, bool HLLive) {
-  switch (DstReg) {
-  // i16 (Stage 2/3).
-  case V6Clang::HL: return 8;              // LHLD (20) -> LXI HL (12)
-  case V6Clang::DE: return HLLive ? 16 : 12;
-  case V6Clang::BC: return HLLive ? 52 : 24;
-  // i8 (Stage 4).
-  case V6Clang::A:  return 8;              // LDA (16) -> MVI A (8)
-  case V6Clang::B:
-  case V6Clang::C:
-  case V6Clang::D:
-  case V6Clang::E:
-  case V6Clang::H:
-  case V6Clang::L:  return HLLive ? 44 : 20;
-  default:      return 0;
-  }
+static int deltaForReload(const MachineInstr &Reload, MachineBasicBlock &Block,
+                          const TargetRegisterInfo *TRI) {
+  using namespace V6ClangCost;
+  Register Dst = Reload.getOperand(0).getReg();
+  if (Dst == V6Clang::HL)
+    return LHLD.Cycles - LXI.Cycles;
+  if (Dst == V6Clang::A)
+    return LDA.Cycles - MVI.Cycles;
+
+  bool Half = Dst == V6Clang::H || Dst == V6Clang::L;
+  bool CanUseHL = Half ? isRegDeadAfterMI(Dst == V6Clang::H ? V6Clang::L : V6Clang::H,
+                                         Reload, Block, TRI)
+                       : isPairDeadAfterMI(V6Clang::HL, Reload, Block, TRI);
+  if (Dst == V6Clang::DE)
+    return (LHLD + XCHG * (CanUseHL ? 1 : 2)).Cycles - LXI.Cycles;
+  if (Dst == V6Clang::BC)
+    return (LHLD + MOVrr * 2).Cycles + (CanUseHL ? 0 : (PUSH + POP).Cycles) -
+           LXI.Cycles;
+
+  auto ViaHL = LXI + MOVrM;
+  auto ViaA = LDA + MOVrr;
+  if (CanUseHL)
+    return ViaHL.Cycles - MVI.Cycles;
+  if (isRegDeadAfterMI(V6Clang::A, Reload, Block, TRI))
+    return ViaA.Cycles - MVI.Cycles;
+  if (findDeadSpareGPR8(Half ? Register() : Dst, Reload, Block, TRI))
+    return (ViaA + MOVrr * 2).Cycles - MVI.Cycles;
+  return (PUSH + (Half ? ViaA : ViaHL) + POP).Cycles - MVI.Cycles;
 }
 
 /// True if Reg overlaps HL (either the pair itself or its 8-bit halves).
@@ -148,7 +154,7 @@ static void markXchgUseUndef(MachineInstr *XchgMI, Register Reg) {
 
 /// Score a single reload candidate. Returns 0 if ineligible (dst not
 /// in the permitted set for this slot's width, or Delta <= 0),
-/// otherwise BlockFrequency * Delta.
+/// otherwise the cycle saving per execution.
 ///
 /// Width selects i16 vs i8 dst set:
 ///   Width == 16: dst must be HL/DE/BC. AllowHL gates HL (2nd-patch
@@ -157,10 +163,9 @@ static void markXchgUseUndef(MachineInstr *XchgMI, Register Reg) {
 ///                (they alias HL used in the unpatched-reload routing
 ///                path); AllowA=false forbids A (2nd-patch A Delta
 ///                = -8 cc).
-static uint64_t scoreReload(const MachineInstr &R, unsigned Width,
-                            bool AllowHL, bool AllowA,
-                            const MachineBlockFrequencyInfo &MBFI,
-                            const TargetRegisterInfo *TRI) {
+static int scoreReload(const MachineInstr &R, unsigned Width,
+                       bool AllowHL, bool AllowA,
+                       const TargetRegisterInfo *TRI) {
   Register Dst = R.getOperand(0).getReg();
   if (Width == 16) {
     if (Dst == V6Clang::HL) {
@@ -180,12 +185,7 @@ static uint64_t scoreReload(const MachineInstr &R, unsigned Width,
     }
   }
   MachineBasicBlock *MBB = const_cast<MachineBasicBlock *>(R.getParent());
-  bool HLLive = !isPairDeadAfterMI(V6Clang::HL, R, *MBB, TRI);
-  int D = deltaForReload(Dst, HLLive);
-  if (D <= 0)
-    return 0;
-  uint64_t Freq = MBFI.getBlockFreq(MBB).getFrequency();
-  return Freq * (uint64_t)D;
+  return deltaForReload(R, *MBB, TRI);
 }
 
 /// Return the index in `Reloads` of the best-scoring eligible
@@ -197,14 +197,19 @@ static int pickBestReload(ArrayRef<MachineInstr *> Reloads,
                           const MachineBlockFrequencyInfo &MBFI,
                           const TargetRegisterInfo *TRI) {
   int Best = -1;
-  uint64_t BestScore = 0;
+  std::pair<uint64_t, uint64_t> BestScore{};
+  const auto &MF = *MBFI.getFunction();
+  bool PreferStatic = Width == 8 && !MF.getFunction().hasProfileData() &&
+                      getV6ClangOptMode(MF) == V6ClangOptMode::Balanced;
   for (size_t i = 0, n = Reloads.size(); i < n; ++i) {
     if (llvm::is_contained(Excluded, (int)i))
       continue;
-    uint64_t Score =
-        scoreReload(*Reloads[i], Width, AllowHL, AllowA, MBFI, TRI);
-    if (Score == 0)
+    int Saving = scoreReload(*Reloads[i], Width, AllowHL, AllowA, TRI);
+    if (Saving <= 0)
       continue;
+    uint64_t Freq = MBFI.getBlockFreq(Reloads[i]->getParent()).getFrequency();
+    std::pair<uint64_t, uint64_t> Score{PreferStatic ? uint64_t(Saving) : 0,
+                      Freq * Saving};
     if (Best < 0 || Score > BestScore) {
       Best = (int)i;
       BestScore = Score;

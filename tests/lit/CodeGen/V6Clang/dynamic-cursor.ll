@@ -57,6 +57,25 @@ body: |
     RET implicit $hl, implicit-def $sp, implicit $sp
 ...
 
+# CHECK-LABEL: name: restore_base
+# CHECK: MOVMr
+# CHECK-NEXT: {{.*}}DCX
+# CHECK-NEXT: RET
+---
+name: restore_base
+tracksRegLiveness: true
+body: |
+  bb.0:
+    liveins: $bc, $a
+    $h = MOVrr $b
+    $l = MOVrr $c
+    $hl = INX $hl
+    MOVMr $a, implicit $hl
+    $h = MOVrr $b
+    $l = MOVrr $c
+    RET implicit $hl, implicit-def $sp, implicit $sp
+...
+
 # CHECK-LABEL: name: invalidations
 # CHECK: $hl = LXI 1
 # CHECK: $hl = LXI 2

@@ -87,7 +87,7 @@ namespace V6ClangCost {
   constexpr V6ClangInstrCost INX{1, 8};       // INX/DCX rp
   constexpr V6ClangInstrCost LXI{3, 12};      // LXI rp, d16
   constexpr V6ClangInstrCost DAD{1, 12};      // DAD rp
-  constexpr V6ClangInstrCost MOVrr{1, 4};     // MOV r, r
+  constexpr V6ClangInstrCost MOVrr{1, 8};     // MOV r, r
   constexpr V6ClangInstrCost MOVrM{1, 8};     // MOV r, M
   constexpr V6ClangInstrCost MOVMr{1, 8};     // MOV M, r
   constexpr V6ClangInstrCost MVI{2, 8};       // MVI r, d8

@@ -156,7 +156,7 @@ The following costs exclude the common load, mask and case bodies.
 | --- | ---: | ---: |
 | Original compare tree | 44 | 66 |
 | Balanced unsigned tree, three tests per path | 34 | 58.5 |
-| Eight three-byte `JMP` entries with unaligned base | 37 | 68 |
+| Eight three-byte `JMP` entries with unaligned base | 37 | 84 |
 | Simplified compare tree | 32 | 58 |
 
 The balanced tree uses `ORA A` instead of `CPI` for the 0/1 split. The
@@ -249,9 +249,8 @@ fields or their writers. Three cases avoid moving a freshly reloaded value:
 In the inlined `k_pressure` loop, six exchanges and one `MOV A,C` disappear
 per iteration, plus six exchanges on exit. The emulator charges four cycles
 for `XCHG` and eight for `MOV A,C` (opcode `0x79`), giving
-`32 * (6 * 4 + 8) + 6 * 4 = 1,048` cycles. The backend's `MOVrr` estimate
-of four cycles understates this saving by 128 cycles. These transformations
-reduce both size and time under either estimate.
+`32 * (6 * 4 + 8) + 6 * 4 = 1,048` cycles. The backend uses the same
+eight-cycle cost for register moves.
 
 The full runner measured 357 to 344 bytes and 40,904 to 39,856 cycles
 (`0x20C7`). The 256-input aggregate stayed `0xBA82` in both modes. `k_sort`

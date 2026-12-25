@@ -1,7 +1,32 @@
 # V6CLANG Instruction Timings
 
 Instruction cycle costs for the Intel 8080 / KR580VM80A on the Vector 06c (3 MHz clock).
-Cross-referenced with TableGen `SchedWriteRes` names from `V6ClangSchedule.td`.
+One machine cycle is four clocks. The [scheduling model](../llvm/lib/Target/V6Clang/V6ClangSchedule.td)
+assigns machine-cycle latencies to real instructions. The [dual cost model](../llvm/lib/Target/V6Clang/V6ClangInstrCost.h)
+uses bytes and clocks for sequence comparisons. LLVM IR transformation weights
+are relative costs, not clock counts.
+
+## Emulator Audit
+
+With the local v6emul source checkout under `tools/v6emul`, run:
+
+```powershell
+.\tools\dev.cmd pwsh -NoProfile -File scripts/audit_instruction_timings.ps1
+```
+
+The [audit](../scripts/audit_instruction_timings.ps1) compares all 256 slots of
+`M_CYCLES` with the scheduling classes, including undocumented aliases, and
+checks the shared cost constants. Use `-EmulatorSource` to select another
+checkout's `libs/v6core/src/cpu_i8080.cpp`. Static latencies use the taken
+path for conditional calls and returns. The emulator shortens the untaken
+paths in `CALL` and `RETCond`, not in the opcode table.
+
+Use v6emul `38094e6` or later. The audit fails on any timing discrepancy.
+Opcode `0x75` (`MOV M,L`) needs two machine cycles (eight clocks):
+`MOVMemReg` captures its operand at `MC=0` and writes memory at `MC=1`.
+The one-cycle entry in `15e5643` skipped the write. With `HL=0x705A` and
+`[HL]` initialized to `0x11`, both the fixed instruction and the control
+`MOV A,L; MOV M,A` store `0x5A`. The direct form saves eight clocks.
 
 ## Scheduling Model
 
