@@ -212,6 +212,29 @@ move. The emulator measured 102 to 100 bytes and 77,724 to 73,116 clocks
 with checksum `0x159E`. Six streams matched the host reference at `-O2` and
 `-Os`. The 20-kernel cycle ratio fell from 0.835x to 0.832x.
 
+## 4E: Preserve BC during indexed address formation
+
+With a byte index in E and the address needed in DE, keep BC in place.
+Load the base into HL and clear D to zero-extend E:
+
+```asm
+LXI H,base
+MVI D,0
+DAD D
+XCHG
+```
+
+The sum and carry are unchanged because the operands of `DAD` are reversed.
+After `XCHG`, HL contains the index instead of the saved BC. Require an
+immediate full overwrite of HL; even a read of L before it prevents the fold.
+The following patched reload keeps its label and immediate.
+
+Five fewer register moves and one fewer `PUSH`/`POP` pair save seven bytes
+and 68 clocks per refill. Across 64 refills, `k_bitreader` fell from 100 B /
+73,116 clocks to 93 B / 68,764 clocks with checksum `0x159E`. Six streams
+matched the reference at both `-O2` and `-Os`. The 20-kernel cycle ratio fell
+from 0.832x to 0.830x; all other workloads were unchanged.
+
 Keep `k_memset` as a speed control: its larger image buys a substantial cycle
 advantage. Do not trade that away simply to match another compiler's size.
 No new comparison kernels, workload changes or stack-pointer streaming.

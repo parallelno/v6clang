@@ -1,6 +1,12 @@
 ; RUN: split-file %s %t
 ; RUN: llc -mtriple=i8080-unknown-v6clang -run-pass=v6clang-xchg-opt -verify-machineinstrs %t/add.mir -o - | FileCheck %s
 
+; CHECK-LABEL: name: indexed_live_low
+; CHECK: PUSH $hl
+; CHECK: DAD $bc
+; CHECK: $hl = POP
+; CHECK: $a = MOVrr $l
+; CHECK-NEXT: $hl = LXI 42
 ; CHECK-LABEL: name: overwrite
 ; CHECK-NOT: XCHG
 ; CHECK-NOT: PUSH
@@ -43,6 +49,27 @@
 ; CHECK-NEXT: XCHG
 
 ;--- add.mir
+---
+name: indexed_live_low
+tracksRegLiveness: true
+body: |
+  bb.0:
+    liveins: $bc, $de
+    $h = MOVrr $b
+    $l = MOVrr $c
+    $bc = LXI 16384
+    PUSH $hl, implicit-def $sp, implicit $sp
+    $h = MVIr 0
+    $l = MOVrr $e
+    DAD $bc, implicit-def $hl, implicit-def $flags, implicit $hl
+    XCHG implicit-def $de, implicit-def $hl, implicit $de, implicit $hl
+    $hl = POP implicit-def $sp, implicit $sp
+    $b = MOVrr $h
+    $c = MOVrr $l
+    $a = MOVrr $l
+    $hl = LXI 42
+    RET implicit $a, implicit $hl, implicit $de, implicit $bc, implicit-def $sp, implicit $sp
+...
 ---
 name: overwrite
 tracksRegLiveness: true

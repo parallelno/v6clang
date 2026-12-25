@@ -328,6 +328,53 @@ static bool foldExchangeRegion(MachineBasicBlock &Block,
   return true;
 }
 
+static bool foldSavedIndex(MachineBasicBlock &Block,
+                           MachineBasicBlock::iterator First) {
+  using namespace V6Clang;
+  auto Next = First;
+  auto Take = [&](unsigned Opcode, unsigned Operands) -> MachineInstr * {
+    if (Next == Block.end() || Next->getOpcode() != Opcode || Next->isBundled() ||
+        Next->getFlags() || Next->getPreInstrSymbol() || Next->getPostInstrSymbol() ||
+        Next->getNumOperands() != Operands || !Next->memoperands_empty() ||
+        llvm::any_of(Next->operands(), [](const MachineOperand &Op) {
+          return Op.isReg() && Op.isUse() && Op.isUndef();
+        }))
+      return nullptr;
+    return &*Next++;
+  };
+  auto *High = Take(MOVrr, 2);
+  auto *Low = Take(MOVrr, 2);
+  if (!High || !Low || !isMovReg(*High, H, B) || !isMovReg(*Low, L, C))
+    return false;
+  auto *Base = Take(LXI, 2);
+  auto *Save = Take(PUSH, 3);
+  auto *Zero = Take(MVIr, 2);
+  auto *Index = Take(MOVrr, 2);
+  auto *Add = Take(DAD, 4);
+  if (!Base || Base->getOperand(0).getReg() != BC ||
+      !Save || Save->getOperand(0).getReg() != HL ||
+      !Zero || Zero->getOperand(0).getReg() != H ||
+      !Zero->getOperand(1).isImm() || Zero->getOperand(1).getTargetFlags() ||
+      Zero->getOperand(1).getImm() != 0 || !Index || !isMovReg(*Index, L, E) ||
+      !Add || Add->getOperand(0).getReg() != BC || !Take(XCHG, 4))
+    return false;
+  auto *Restore = Take(POP, 3);
+  auto *BackHigh = Take(MOVrr, 2);
+  auto *BackLow = Take(MOVrr, 2);
+  if (!Restore || Restore->getOperand(0).getReg() != HL ||
+      !BackHigh || !BackLow || !isMovReg(*BackHigh, B, H) || !isMovReg(*BackLow, C, L) ||
+      Next == Block.end() || Next->getOpcode() != LXI || Next->isBundled() ||
+      Next->getNumOperands() != 2 || Next->getOperand(0).getReg() != HL)
+    return false;
+
+  Base->getOperand(0).setReg(HL);
+  Zero->getOperand(0).setReg(D);
+  Add->getOperand(0).setReg(DE);
+  for (auto *Copy : {High, Low, Save, Index, Restore, BackHigh, BackLow})
+    Copy->eraseFromParent();
+  return true;
+}
+
 static bool foldSavedAdd(MachineBasicBlock &Block,
                          MachineBasicBlock::iterator First) {
   using namespace V6Clang;
@@ -398,6 +445,11 @@ bool V6ClangXchgOpt::runOnMachineFunction(MachineFunction &MF) {
     // Cancel adjacent XCHG pairs that tryXchg may have created by placing
     // a new XCHG next to an existing one.  XCHG; XCHG = no-op (O44).
     for (auto I = MBB.begin(), E = MBB.end(); I != E; ) {
+      if (I->getOpcode() == V6Clang::MOVrr && foldSavedIndex(MBB, I)) {
+        I = MBB.begin();
+        FoldedStep = Changed = true;
+        continue;
+      }
       if (I->getOpcode() != V6Clang::XCHG) {
         ++I;
         continue;
