@@ -43,12 +43,21 @@ return `0x1E00`; `-Os` also emits direct `ADD M; MOV M,A`.
 | Flags | 99 / 209,040 | 91 / 157,840 |
 | Both | 89 / 159,888 | 87 / 151,696 |
 
-## P2 - Reduce padding
+## P2 - Reduce padding [implemented]
 
 Try placing page anchors before small fillers. Inspect maps for both
 gaps in `fannkuch`; preserve input alignment, section GC, BSS clearing
 and the existing packed-window guarantees. Compare ROM size, BSS end
 and startup clocks separately. Do not infer IR alignment from a map.
+
+Move the byte-aligned prefix of ordinary shared BSS behind its first
+page anchor and intervening objects. Skip explicit sections, separate
+data sections and already aligned prefixes. This removes an internal
+gap, not the required gap between the image and the aligned section.
+With `perm` aligned, `__bss_end` falls from `0x408` to `0x316` (242 bytes
+saved), ROM stays 285 bytes, and clocks fall from 17,142,216 to 17,128,640.
+The unmodified program remains 315 bytes / 24,196,364 clocks. All four
+column timings match P1.
 
 ## P3 - Identify placement candidates
 

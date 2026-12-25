@@ -77,6 +77,7 @@ FunctionPass *createV6ClangStaticStackAllocPass();
 /// IR-level pass: promote allocas of non-reentrant functions to per-function
 /// globals before SelectionDAG ISel (companion to V6ClangStaticStackAlloc).
 ModulePass *createV6ClangAllocaPromotePass();
+ModulePass *createV6ClangPagePlacementPass(const TargetMachine &TM);
 
 /// Post-RA pass: spill forwarding (O16).
 FunctionPass *createV6ClangSpillForwardingPass();

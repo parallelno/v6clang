@@ -45,6 +45,7 @@ add_llvm_target(V6ClangCodeGen
   V6ClangSpillPatchedReload.cpp
   V6ClangStaticStackAlloc.cpp
   V6ClangAllocaPromote.cpp
+  V6ClangPagePlacement.cpp
   V6ClangSubtarget.cpp
   V6ClangTargetMachine.cpp
   V6ClangTargetTransformInfo.cpp

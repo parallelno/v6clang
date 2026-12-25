@@ -207,6 +207,7 @@ public:
     // forms in ISel, avoiding the V6ClangISD::DAD XCHG dance for stack-local
     // pointer arithmetic.
     addPass(createV6ClangAllocaPromotePass());
+    addPass(createV6ClangPagePlacementPass(getV6ClangTargetMachine()));
   }
 };
 
