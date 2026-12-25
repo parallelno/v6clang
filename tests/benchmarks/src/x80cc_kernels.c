@@ -332,6 +332,69 @@ int k_pressure(void) {
     return (int)(a ^ b ^ c ^ d ^ e ^ f ^ g ^ h);
 }
 
+/* Ordinary definitions: the compiler chooses the table layout. */
+static const unsigned char wave[64] = {
+    128,140,153,165,177,188,199,209,218,226,234,240,245,250,253,254,
+    255,254,253,250,245,240,234,226,218,209,199,188,177,165,153,140,
+    128,116,103,91,79,68,57,47,38,30,22,16,11,6,3,2,
+    1,2,3,6,11,16,22,30,38,47,57,68,79,91,103,116
+};
+static const unsigned char ramp[64] = {
+    0,8,16,24,32,40,48,56,64,72,80,88,96,104,112,120,
+    128,136,144,152,160,168,176,184,192,200,208,216,224,232,240,248,
+    255,247,239,231,223,215,207,199,191,183,175,167,159,151,143,135,
+    127,119,111,103,95,87,79,71,63,55,47,39,31,23,15,7
+};
+static const unsigned periods[32] = {
+    3822,3608,3405,3214,3034,2863,2703,2551,2408,2273,2145,2025,
+    1911,1804,1703,1607,1517,1432,1351,1276,1204,1136,1073,1012,
+    956,902,851,804,758,716,676,638
+};
+
+int k_lut_byte(void) {
+    unsigned char phase = input;
+    unsigned sum = 0;
+    for (unsigned i = 0; i < 500; ++i) {
+        sum += wave[phase & 63];
+        phase += 13;
+    }
+    return (int)sum;
+}
+
+int k_lut_word(void) {
+    unsigned char note = input;
+    unsigned sum = 0;
+    for (unsigned i = 0; i < 512; ++i) {
+        sum += periods[note & 31] ^ i;
+        note += 7;
+    }
+    return (int)sum;
+}
+
+int k_lut_shared(void) {
+    unsigned char phase = input;
+    unsigned sum = 0;
+    for (unsigned i = 0; i < 512; ++i) {
+        unsigned char x = phase & 63;
+        sum += wave[x] ^ ramp[x];
+        phase += 11;
+    }
+    return (int)sum;
+}
+
+int k_lut_mixed(void) {
+    fill_buf();
+    unsigned char phase = input;
+    unsigned sum = 0;
+    for (unsigned i = 0; i < 512; ++i) {
+        unsigned char x = phase & 63;
+        buf[x] += wave[x];
+        sum += buf[x];
+        phase += 5;
+    }
+    return (int)sum;
+}
+
 /* Fixed RAM addresses give both compilers the same page and plane layout. */
 int k_page_lookup(void) {
     unsigned char *page = (unsigned char *)0x7B00;

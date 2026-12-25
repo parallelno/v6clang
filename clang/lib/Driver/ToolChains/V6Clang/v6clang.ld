@@ -23,8 +23,6 @@ SECTIONS {
   .text   : { KEEP(*(.text._start)) *(.text*) }
   .rodata : { *(.rodata*) }
   .data   : { *(.data*) }
-  . = ALIGN(1);
-  __bss_start = .;
   .bss.pack : {
     *(.bss.pack.align)
     *(.bss.pack.window)
@@ -32,6 +30,9 @@ SECTIONS {
   }
   .bss    : { *(.bss .bss.* COMMON) }
   __bss_end = .;
+  /* Skip the alignment gap before the first live zero-fill section. */
+  __bss_start = SIZEOF(.bss.pack) ? ADDR(.bss.pack) :
+                SIZEOF(.bss) ? ADDR(.bss) : __bss_end;
   PROVIDE(__stack_top = 0x0000);
   /* At minimum crt0 pushes the return address of __entry. */
   PROVIDE(__stack_size = 2);

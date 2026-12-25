@@ -103,15 +103,23 @@ The Clang driver enables automatic page placement at `-O2`. Use
 `-mno-v6clang-auto-page-placement` to disable it, or
 `-mv6clang-auto-page-placement` to request it at another optimized level.
 `-mllvm -v6clang-report-page-placement` prints the candidate ranking.
-Weights are based on static block frequencies, not measured trip counts.
-The policy considers internal zero-initialized arrays with directly
-indexed byte accesses in loops. Shared index extensions, ordinary
-pointer walks, external objects and custom sections do not qualify.
+Weights use static block frequencies, scaled by known outer loop trip
+counts when available. The pass considers local and strong DSO-local
+array definitions in BSS, initialized data and read-only storage. It
+recognizes byte indices, masked word indices and page-stepped cursors.
+Shared indices count once per address, not once per memory operation.
+Ordinary pointer walks, declarations, replaceable definitions and custom
+sections do not qualify.
 
-Each new alignment can cost up to 255 bytes. The compiler compares the
-estimated address arithmetic savings against startup clearing time,
-grouping whole-page arrays in shared BSS. It moves byte-aligned fillers
-out of the gap before the first anchor. Manual `aligned(256)` requests
+Each new alignment can cost up to 255 bytes. Initialized tables can grow
+the loadable image but need no startup clearing. Ordinary promoted read-only
+tables get separate input sections so unused tables can be discarded.
+The default script starts clearing at the first nonempty packed or ordinary
+BSS section, skipping leading padding but not holes between live objects.
+Whole-page BSS arrays are grouped at the front; a shared index or a combined
+weight of at least 32 qualifies them. Partial pages still have to offset
+worst-case clearing time. The pass moves byte-aligned fillers out of the
+gap before the first anchor. Manual `aligned(256)` requests
 remain binding regardless of the automatic placement option.
 A linker window only guarantees containment, not a zero low byte. Neither
 window placement nor an observed address in a link map is a substitute

@@ -73,6 +73,8 @@ KERNEL_CHECKSUMS = {
     "k_state_dispatch": 0x0766,
     "k_page_word_lookup": 0xFB00, "k_page_word_store": 0xE780,
     "k_page_records": 0x8EF8, "k_page_tiles": 0x6E00,
+    "k_lut_byte": 0xFAC5, "k_lut_word": 0xDF80,
+    "k_lut_shared": 0xF6D0, "k_lut_mixed": 0xF900,
 }
 # Environment variable each optional comparator depends on, and how to set it.
 COMPILER_ENV = {

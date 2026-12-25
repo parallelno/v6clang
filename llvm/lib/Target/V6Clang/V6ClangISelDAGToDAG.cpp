@@ -136,8 +136,7 @@ static SDValue selectPageOffset(SelectionDAG &DAG, SDNode *Addr, SDValue Index,
   bool NeedMask = (Mask->getZExtValue() | (Bias >> Double)) != Limit;
   SDValue Lo = Index.getOperand(0);
   if (Lo.getValueType() == MVT::i16) {
-    if (NeedMask && !Index.hasOneUse())
-      return {};
+    // Shared page bases can reuse the same byte mask through DAG CSE.
     Lo = Lo.getOpcode() == ISD::BUILD_PAIR
              ? Lo.getOperand(0)
              : DAG.getTargetExtractSubreg(V6Clang::sub_lo, DL, MVT::i8, Lo);

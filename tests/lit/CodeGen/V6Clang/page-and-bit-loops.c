@@ -1,8 +1,13 @@
-// RUN: clang -target i8080-unknown-v6clang -O2 -mllvm -verify-machineinstrs -S %s -o - | FileCheck %s
+// RUN: clang -target i8080-unknown-v6clang -O2 -mno-v6clang-auto-page-placement -mllvm -verify-machineinstrs -S %s -o - | FileCheck %s
+// RUN: clang -target i8080-unknown-v6clang -O2 -mllvm -verify-machineinstrs -S %s -o - | FileCheck %s --check-prefix=AUTO
 // RUN: clang -target i8080-unknown-v6clang -Os -fwrapv -mllvm -verify-machineinstrs -S %s -o - | FileCheck %s --check-prefix=SIGN
 
 unsigned char stream[256];
 
+// AUTO-LABEL: read_stream:
+// AUTO: MVI D, >(stream)
+// AUTO-NOT: DAD D
+// AUTO: LDAX D
 // CHECK-LABEL: read_stream:
 // CHECK-NOT: RLC
 // CHECK: STA [[STATE:[^+ ]+]]+1
@@ -182,6 +187,10 @@ unsigned tile_sum(unsigned char tile) {
 unsigned char source[5 * 256] __attribute__((aligned(256)));
 unsigned char destination[5 * 256];
 
+// AUTO-LABEL: add_columns:
+// AUTO: >(destination)
+// AUTO: ADD M
+// AUTO-NEXT: MOV M, A
 // CHECK-LABEL: add_columns:
 // CHECK: LDAX {{[BD]}}
 // CHECK-NEXT: STA 0xf802

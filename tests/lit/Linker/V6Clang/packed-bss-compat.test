@@ -51,12 +51,12 @@
 # NON-V6CLANG-DAG: 000000000000010a {{.*}} non_v6clang_filler
 # NON-V6CLANG-DAG: 000000000000011a {{.*}} non_v6clang_anchor
 # EMPTY-DAG: ordinary_bss
-# EMPTY-DAG: __bss_start
+# EMPTY-DAG: 00000200 {{.*}} __bss_start
 # EMPTY-DAG: __bss_end
-# BOUNDS: .bss.pack NOBITS
+# BOUNDS: .bss.pack NOBITS [[PACK:[0-9a-f]+]]
 # BOUNDS-DAG: kept_block
 # BOUNDS-DAG: ordinary_bss
-# BOUNDS-DAG: __bss_start
+# BOUNDS-DAG: [[PACK]] {{.*}} __bss_start
 # BOUNDS-DAG: __bss_end
 
 #--- roots.ld
@@ -150,6 +150,7 @@ non_v6clang_anchor:
 
 #--- ordinary.s
 .section .bss,"aw",@nobits
+.p2align 8
 .globl ordinary_bss
 ordinary_bss:
   .zero 10
