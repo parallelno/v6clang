@@ -375,6 +375,70 @@ static bool reuseIncomingCarry(MachineBasicBlock &Join, const TargetInstrInfo &T
   return true;
 }
 
+static bool reuseRotateCarry(MachineBasicBlock &Block, const TargetInstrInfo &TII,
+                             const TargetRegisterInfo &TRI) {
+  auto Jump = Block.getFirstTerminator();
+  if (!Block.getParent()->getRegInfo().tracksLiveness() || Jump == Block.end() ||
+      std::next(Jump) != Block.end() ||
+      (Jump->getOpcode() != V6Clang::JZ && Jump->getOpcode() != V6Clang::JNZ) ||
+      std::distance(Block.begin(), Jump) < 6)
+    return false;
+  auto Mask = std::prev(Jump);
+  auto Restore = std::prev(Mask);
+  auto Write = std::prev(Restore);
+  auto Rotate = std::prev(Write);
+  auto Read = std::prev(Rotate);
+  auto Plain = [](const MachineInstr &Inst) {
+    return !Inst.isBundled() && !Inst.getFlags() && !Inst.getPreInstrSymbol() &&
+           !Inst.getPostInstrSymbol();
+  };
+  auto Move = [&](const MachineInstr &Inst) {
+    return Inst.getOpcode() == V6Clang::MOVrr && Inst.getNumOperands() == 2 &&
+           !Inst.getOperand(1).isUndef() && Plain(Inst);
+  };
+  if (!Plain(*Jump) || Jump->getNumOperands() != 2 || !Plain(*Mask) ||
+      Mask->getOpcode() != V6Clang::ANI || Mask->getNumOperands() != 4 ||
+      !Mask->getOperand(2).isImm() || Mask->getOperand(2).getTargetFlags() ||
+      Mask->getOperand(2).getImm() != 1 || !Move(*Restore) ||
+      Restore->getOperand(0).getReg() != V6Clang::A || !Move(*Write) ||
+      Write->getOperand(1).getReg() != V6Clang::A || !Plain(*Rotate) ||
+      Rotate->getOpcode() != V6Clang::RAR || Rotate->getNumOperands() != 4 ||
+      Rotate->getOperand(1).isUndef() || !Move(*Read) ||
+      Read->getOperand(0).getReg() != V6Clang::A)
+    return false;
+  Register Byte = Read->getOperand(1).getReg();
+  Register Saved = Restore->getOperand(1).getReg();
+  if (Byte == Saved || Saved == V6Clang::A || Byte == V6Clang::A ||
+      Write->getOperand(0).getReg() != Byte)
+    return false;
+  for (auto *Succ : Block.successors())
+    for (const auto &Live : Succ->liveins())
+      if (TRI.regsOverlap(Live.PhysReg, Saved) ||
+          TRI.regsOverlap(Live.PhysReg, V6Clang::A) ||
+          TRI.regsOverlap(Live.PhysReg, V6Clang::FLAGS))
+        return false;
+
+  auto Save = Read;
+  while (Save != Block.begin()) {
+    --Save;
+    if (Move(*Save) && Save->getOperand(0).getReg() == Saved &&
+        Save->getOperand(1).getReg() == Byte) {
+      Jump->setDesc(TII.get(Jump->getOpcode() == V6Clang::JZ ? V6Clang::JNC
+                                                             : V6Clang::JC));
+      Save->eraseFromParent();
+      Restore->eraseFromParent();
+      Mask->eraseFromParent();
+      recomputeLivenessFlags(Block);
+      return true;
+    }
+    if (!Plain(*Save) || Save->isCall() || Save->isInlineAsm() ||
+        Save->readsRegister(Saved, &TRI) || Save->modifiesRegister(Saved, &TRI) ||
+        Save->modifiesRegister(Byte, &TRI))
+      break;
+  }
+  return false;
+}
+
 static bool foldConditionalAdd(MachineBasicBlock &Head, const TargetInstrInfo &TII,
                                const TargetRegisterInfo &TRI) {
   auto Jump = Head.getFirstTerminator();
@@ -473,6 +537,7 @@ bool V6ClangRedundantFlagElim::runOnMachineFunction(MachineFunction &MF) {
     const auto *TII = MF.getSubtarget().getInstrInfo();
     const auto *TRI = MF.getSubtarget().getRegisterInfo();
     Changed |= reuseIncomingCarry(MBB, *TII, *TRI);
+    Changed |= reuseRotateCarry(MBB, *TII, *TRI);
     Changed |= foldConditionalAdd(MBB, *TII, *TRI);
     auto Jump = MBB.getFirstTerminator();
     if (Jump != MBB.end() &&

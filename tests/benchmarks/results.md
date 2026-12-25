@@ -10,7 +10,7 @@ Cycle counts and ROM sizes for pure-C benchmarks compiled with each i8080-capabl
 |---|---|---|---|---|---|
 | bsort | **97 B** / <span style="color:gray">3,297,044 cc</span> (**1.00x**) | **97 B** / <span style="color:gray">3,297,044 cc</span> (**1.00x**) | **97 B** / <span style="color:gray">3,297,044 cc</span> (**1.00x**) | **229 B** / <span style="color:gray">10,908,212 cc</span> (**3.31x**) | **1206 B** / <span style="color:gray">24,400,688 cc</span> (**7.40x**) |
 | sieve | **213 B** / <span style="color:gray">4,119,092 cc</span> (**1.00x**) | **198 B** / <span style="color:gray">4,319,084 cc</span> (**1.05x**) | **198 B** / <span style="color:gray">4,319,084 cc</span> (**1.05x**) | **212 B** / <span style="color:gray">5,158,260 cc</span> (**1.25x**) | **9137 B** / <span style="color:gray">11,444,112 cc</span> (**2.78x**) |
-| fib_crc | **158 B** / <span style="color:gray">53,272 cc</span> (**1.00x**) | **158 B** / <span style="color:gray">53,272 cc</span> (**1.00x**) | **158 B** / <span style="color:gray">53,272 cc</span> (**1.00x**) | **325 B** / <span style="color:gray">268,316 cc</span> (**5.04x**) | **1157 B** / <span style="color:gray">284,048 cc</span> (**5.33x**) |
+| fib_crc | **150 B** / <span style="color:gray">44,056 cc</span> (**1.00x**) | **150 B** / <span style="color:gray">44,056 cc</span> (**1.00x**) | **150 B** / <span style="color:gray">44,056 cc</span> (**1.00x**) | **325 B** / <span style="color:gray">268,316 cc</span> (**6.09x**) | **1157 B** / <span style="color:gray">284,048 cc</span> (**6.45x**) |
 | fannkuch | **315 B** / <span style="color:gray">24,196,364 cc</span> (**1.00x**) | **318 B** / <span style="color:gray">24,245,948 cc</span> (**1.00x**) | **315 B** / <span style="color:gray">24,196,364 cc</span> (**1.00x**) | **390 B** / <span style="color:gray">32,033,408 cc</span> (**1.32x**) | **1442 B** / <span style="color:gray">59,145,260 cc</span> (**2.44x**) |
 | lfsr16 | **90 B** / <span style="color:gray">730,452 cc</span> (**1.00x**) | **90 B** / <span style="color:gray">730,452 cc</span> (**1.00x**) | **90 B** / <span style="color:gray">730,452 cc</span> (**1.00x**) | **193 B** / <span style="color:gray">2,623,324 cc</span> (**3.59x**) | **1021 B** / <span style="color:gray">4,473,860 cc</span> (**6.12x**) |
 
@@ -60,7 +60,7 @@ Subtracted `k_none` image sizes: V6CLANG -O2: 35 B, x80cc -O2: 252 B, x80cc -O3:
 | k_memset | 79 B / 31,328 | 55 B / 52,056 | 55 B / 52,056 | 0.60x | `0x0855` |
 | k_columns | 102 B / 174,224 | 100 B / 196,308 | 100 B / 196,308 | 0.89x | `0x1E00` |
 | k_bits | 155 B / 102,332 | 113 B / 118,400 | 113 B / 118,400 | 0.86x | `0xCD14` |
-| k_strings | 369 B / 187,688 | 237 B / 191,812 | 320 B / 194,884 | 0.96x | `0xFF4E` |
+| k_strings | 365 B / 187,432 | 237 B / 191,812 | 320 B / 194,884 | 0.96x | `0xFF4E` |
 | k_structs | 393 B / 67,408 | 339 B / 104,232 | 366 B / 89,052 | 0.76x | `0xE82A` |
 | k_longs | 219 B / 60,192 | 233 B / 63,356 | 254 B / 63,328 | 0.95x | `0x6353` |
 | k_pressure | 344 B / 39,856 | 371 B / 48,032 | 371 B / 48,032 | 0.83x | `0x20C7` |

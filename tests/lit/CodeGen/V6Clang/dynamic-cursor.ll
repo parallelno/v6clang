@@ -3,6 +3,48 @@
 
 ;--- cursor.mir
 
+# CHECK-LABEL: name: independent_load
+# CHECK-NOT: DCX
+# CHECK: $bc = LXI 128
+# CHECK-NEXT: {{.*}}MOVMr
+# CHECK-NEXT: {{.*}}$hl = LXI 255
+# CHECK-NEXT: {{.*}}RET
+---
+name: independent_load
+tracksRegLiveness: true
+body: |
+  bb.0:
+    liveins: $hl, $a
+    $hl = DCX $hl
+    $bc = LXI 128
+    $hl = INX $hl
+    MOVMr $a, implicit $hl
+    $bc = INX $bc
+    $hl = LXI 255
+    $bc = DCX $bc
+    RET implicit $bc, implicit $hl, implicit-def $sp, implicit $sp
+...
+
+# CHECK-LABEL: name: dependent_load
+# CHECK: $hl = DCX
+# CHECK-NEXT: {{.*}}$hl = LXI 128
+# CHECK-NEXT: {{.*}}$hl = INX
+# CHECK-NEXT: {{.*}}$de = LXI 42
+# CHECK-NEXT: {{.*}}$bc = DCX
+---
+name: dependent_load
+tracksRegLiveness: true
+body: |
+  bb.0:
+    liveins: $hl, $bc
+    $hl = DCX $hl
+    $hl = LXI 128
+    $hl = INX $hl
+    $de = LXI 42
+    $bc = DCX $bc
+    RET implicit $bc, implicit $hl, implicit $de, implicit-def $sp, implicit $sp
+...
+
 # CHECK-LABEL: name: fields
 # CHECK: MOVMr
 # CHECK-NEXT: {{.*}}INX

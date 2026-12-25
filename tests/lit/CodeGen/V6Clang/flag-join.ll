@@ -1,6 +1,23 @@
 ; RUN: split-file %s %t
 ; RUN: llc -mtriple=i8080-unknown-v6clang -run-pass=v6clang-redundant-flag-elim -verify-machineinstrs %t/flags.mir -o - | FileCheck %s
 
+; CHECK-LABEL: name: rotate_zero
+; CHECK-NOT: $d = MOVrr
+; CHECK: RAR
+; CHECK-NEXT: {{.*}}$b = MOVrr
+; CHECK-NEXT: {{.*}}$a = MOVrr {{(killed )?}}$c
+; CHECK-NEXT: {{.*}}RAR
+; CHECK-NEXT: {{.*}}$c = MOVrr
+; CHECK-NEXT: JNC %bb.2
+; CHECK-LABEL: name: rotate_nonzero
+; CHECK-NOT: $e = MOVrr
+; CHECK: RAR
+; CHECK-NEXT: {{.*}}$b = MOVrr
+; CHECK-NEXT: JC %bb.2
+; CHECK-LABEL: name: rotate_live
+; CHECK: $d = MOVrr
+; CHECK: ANI
+; CHECK-NEXT: JZ %bb.2
 ; CHECK-LABEL: name: direct_add
 ; CHECK-NOT: MOVrr
 ; CHECK: JC %bb.2
@@ -36,6 +53,67 @@
 ; CHECK: JNZ %bb.4
 
 ;--- flags.mir
+---
+name: rotate_zero
+tracksRegLiveness: true
+body: |
+  bb.0:
+    liveins: $bc
+    $d = MOVrr $c
+    $a = MOVrr $b
+    $a = ORAr $a, $a, implicit-def $flags
+    $a = RAR $a, implicit-def $flags, implicit $flags
+    $b = MOVrr $a
+    $a = MOVrr $c
+    $a = RAR $a, implicit-def $flags, implicit $flags
+    $c = MOVrr $a
+    $a = MOVrr $d
+    $a = ANI $a, 1, implicit-def $flags
+    JZ %bb.2, implicit $flags
+  bb.1:
+    RET implicit-def $sp, implicit $sp
+  bb.2:
+    liveins: $bc
+    RET implicit $bc, implicit-def $sp, implicit $sp
+...
+---
+name: rotate_nonzero
+tracksRegLiveness: true
+body: |
+  bb.0:
+    liveins: $b, $flags
+    $e = MOVrr $b
+    $a = MOVrr $b
+    $a = RAR $a, implicit-def $flags, implicit $flags
+    $b = MOVrr $a
+    $a = MOVrr $e
+    $a = ANI $a, 1, implicit-def $flags
+    JNZ %bb.2, implicit $flags
+  bb.1:
+    RET implicit-def $sp, implicit $sp
+  bb.2:
+    liveins: $b
+    RET implicit $b, implicit-def $sp, implicit $sp
+...
+---
+name: rotate_live
+tracksRegLiveness: true
+body: |
+  bb.0:
+    liveins: $c, $e, $flags
+    $d = MOVrr $c
+    $a = MOVrr $c
+    $a = RAR $a, implicit-def $flags, implicit $flags
+    $c = MOVrr $a
+    $a = MOVrr $d
+    $a = ANI $a, 1, implicit-def $flags
+    JZ %bb.2, implicit $flags
+  bb.1:
+    RET implicit-def $sp, implicit $sp
+  bb.2:
+    liveins: $de
+    RET implicit $de, implicit-def $sp, implicit $sp
+...
 ---
 name: direct_add
 tracksRegLiveness: true

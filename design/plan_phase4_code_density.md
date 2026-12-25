@@ -170,11 +170,34 @@ from 0.844x to 0.835x.
   patch store remain ordered. Replacing the 28-clock save/restore with an
   eight-clock inverse step saves 20 clocks on each of 60 refills.
 
-## Later batches
+## 4C: Repeated work in string and shift loops
 
-| Batch | Investigation | Gate before implementation |
-|---|---|---|
-| 4C | Look for duplicated tails and repeated materialization in `k_strings` and shared programs | Include new branches, relocation bytes and execution frequency in the cost. |
+Two identical loop bodies can have different continuations. Outlining the
+two eight-byte string copy loops into a subroutine would replace 16 bytes
+with eight bytes of code, one `RET` and two three-byte `CALL`s (including
+their address operands). Saving one byte would cost `16 * (24 + 12) = 576`
+clocks across eight outer iterations. Keep the loops inline.
+
+**Independent cursor loads.** In both reversal preheaders, a pointer takes
+a step and immediately undoes it around a load of another register pair.
+`DCX H; LXI B,buf+128; INX H` reduces to `LXI B,buf+128`. The relocation
+and flags are unchanged. Reject stack steps, dependent loads, protected
+instructions and mismatched pairs. Both directions work modulo 65536.
+The cursor-only build changed just `k_strings`: 369 to 365 bytes and
+187,688 to 187,432 clocks (`2 * 8 * 16` saved), checksum `0xFF4E`.
+
+**Rotate carry.** The two byte loops in `fib_crc` each use `RAR` to shift
+the low byte through carry. Carry then holds the old bit zero. Instead of
+saving that byte before the shift and executing `MOV A,D; ANI 1; JZ` after
+it, branch with `JNC` immediately after the result store. `JNZ` becomes
+`JC`. Require the same unmodified source, an unused saved copy, and dead
+accumulator, saved register and flags on both outgoing edges.
+
+This removes two moves and one immediate mask per copy, with no new branch
+or relocation. Across 24 words, two bytes per word and eight bits per byte,
+the saving is `384 * 24 = 9,216` clocks. The combined build reduced
+`fib_crc` from 158 to 150 bytes and 53,272 to 44,056 clocks in all three
+reported V6CLANG modes. No other benchmark rows changed beyond `k_strings`.
 
 Keep `k_memset` as a speed control: its larger image buys a substantial cycle
 advantage. Do not trade that away simply to match another compiler's size.

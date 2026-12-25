@@ -1,4 +1,5 @@
 ; RUN: llc -march=v6clang < %s | FileCheck %s
+; RUN: llc -march=v6clang -v6clang-disable-redundant-flag-elim < %s | FileCheck %s --check-prefix=NARROW
 ; RUN: llc -march=v6clang -v6clang-disable-type-narrowing < %s | FileCheck %s --check-prefix=OFF
 
 target triple = "i8080-unknown-v6clang"
@@ -23,8 +24,15 @@ target triple = "i8080-unknown-v6clang"
 ;
 ; CHECK-LABEL: and_zerotest_phi_siblings:
 ; CHECK-NOT:   LXI
-; CHECK:       ANI
+; CHECK:       MOV A, L
+; CHECK-NEXT:  RAR
+; CHECK-NEXT:  MOV L, A
+; CHECK-NEXT:  JNC
 ; CHECK-NOT:   ORA
+; NARROW-LABEL: and_zerotest_phi_siblings:
+; NARROW-NOT:   LXI
+; NARROW:       ANI 1
+; NARROW-NEXT:  JZ
 ; OFF-LABEL: and_zerotest_phi_siblings:
 ; OFF:         LXI
 ; --------------------------------------------------------------------------

@@ -259,15 +259,28 @@ static bool foldDynamicCursor(MachineBasicBlock &MBB) {
       }
     }
     if (It != MBB.end() && !cursorBarrier(*It)) {
-      if (((MI.getOpcode() == V6Clang::DCX && It->getOpcode() == V6Clang::INX) ||
-           (MI.getOpcode() == V6Clang::INX && It->getOpcode() == V6Clang::DCX)) &&
-          MI.getOperand(0).getReg() != V6Clang::SP &&
-          MI.getOperand(0).getReg() == It->getOperand(0).getReg() &&
-          !MI.getFlags() && !It->getFlags()) {
-        Current->eraseFromParent();
-        (It++)->eraseFromParent();
-        Changed = true;
-        continue;
+      if ((MI.getOpcode() == V6Clang::DCX || MI.getOpcode() == V6Clang::INX) &&
+          !MI.getFlags() && MI.getOperand(0).getReg() != V6Clang::SP &&
+          MI.getNumOperands() == 2 && !MI.getOperand(1).isUndef()) {
+        Register Pair = MI.getOperand(0).getReg();
+        unsigned Inverse = MI.getOpcode() == V6Clang::DCX ? V6Clang::INX
+                                                         : V6Clang::DCX;
+        auto Undo = It;
+        if (It->getOpcode() == V6Clang::LXI && !It->getFlags() &&
+            It->getOperand(0).getReg() != V6Clang::SP &&
+            !It->readsRegister(Pair, TRI) && !It->modifiesRegister(Pair, TRI))
+          ++Undo;
+        if (Undo != MBB.end() && Undo->getOpcode() == Inverse &&
+            !cursorBarrier(*Undo) && !Undo->getFlags() &&
+            Undo->getNumOperands() == 2 && !Undo->getOperand(1).isUndef() &&
+            Undo->getOperand(0).getReg() == Pair) {
+          if (Undo == It)
+            ++It;
+          Undo->eraseFromParent();
+          Current->eraseFromParent();
+          Changed = true;
+          continue;
+        }
       }
       Register Source;
       int Target = 0;
