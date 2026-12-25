@@ -31,6 +31,7 @@ Output: tests/benchmarks/results.md (+ stdout summary)
 from __future__ import annotations
 
 import argparse
+import heapq
 import os
 import random
 import re
@@ -364,12 +365,16 @@ def verify_ramdisk(out: str, blocks: list[bytes]) -> None:
                                f"got 0x{actual[offset]:02X}, expected 0x{expected[offset]:02X}")
 
 
-def verify_jpeg_screen(out: str, screenshot: Path, expected: bytes) -> None:
+def memory_dump(out: str) -> bytes:
     _, marker, dump = out.partition("MEMORY:\n")
     rows = re.findall(r"^([0-9A-F]{4}):((?: [0-9A-F]{2}){16})$", dump, re.MULTILINE)
     if not marker or [int(addr, 16) for addr, _ in rows] != list(range(0, 0x10000, 16)):
         raise RuntimeError("incomplete or unordered emulator memory dump")
-    memory = bytes.fromhex("".join(row for _, row in rows))
+    return bytes.fromhex("".join(row for _, row in rows))
+
+
+def verify_jpeg_screen(out: str, screenshot: Path, expected: bytes) -> None:
+    memory = memory_dump(out)
     planes = (0xe000, 0xc000, 0xa000, 0x8000)
     palette = (0, 4, 0x20, 0x24, 0x80, 0x84, 0xa0, 0xa4,
                0, 7, 0x38, 0x3f, 0xc0, 0xc7, 0xf8, 0xff)
@@ -403,13 +408,16 @@ def verify_jpeg_screen(out: str, screenshot: Path, expected: bytes) -> None:
 
 
 def run_kernel_rom(image: Path, blocks: list[bytes] | None = None,
-                   screen: bytes | None = None, expected: int | None = None) -> tuple[int, int, int]:
+                   screen: bytes | None = None, expected: int | None = None,
+                   upper_ram: bytes | None = None) -> tuple[int, int, int]:
     cmd = emulator_command(image, 0x0100)
     if blocks is not None:
         cmd += ["--dump-ramdisk", "0"]
+    if screen is not None or upper_ram is not None:
+        cmd.append("--dump-memory")
     if screen is not None:
         screenshot = image.with_suffix(".bmp")
-        cmd += ["--dump-memory", "--screenshot", str(screenshot)]
+        cmd += ["--screenshot", str(screenshot)]
     out = run_checked(cmd)
     halt = re.search(r"HALT at PC=0x([0-9A-Fa-f]+) after (\d+) cpu_cycles", out)
     high = re.search(r"\bH=([0-9A-Fa-f]{2})\b", out)
@@ -423,6 +431,12 @@ def run_kernel_rom(image: Path, blocks: list[bytes] | None = None,
         verify_ramdisk(out, blocks)
     if screen is not None:
         verify_jpeg_screen(out, screenshot, screen)
+    if upper_ram is not None:
+        memory = memory_dump(out)
+        for addr, value in enumerate(upper_ram, 0x8000):
+            if memory[addr] != value:
+                raise RuntimeError(f"{image.name}: RAM mismatch at 0x{addr:04X}: "
+                                   f"got 0x{memory[addr]:02X}, expected 0x{value:02X}")
     return int(halt[1], 16), int(halt[2]), checksum
 
 
@@ -472,15 +486,17 @@ def executable_size(symbols: Path, image: bytes, x80: bool) -> int:
 def measure_kernel(compiler: Path, source: Path, kernel: str, expected: int, x80: bool,
                    work: Path, blocks: list[bytes] | None = None,
                    screen: bytes | None = None, video: bool = False,
-                   keep_rom_as: Path | None = None) -> tuple[int, int, int | None]:
+                   keep_rom_as: Path | None = None,
+                   upper_ram: bytes | None = None) -> tuple[int, int, int | None]:
     image = work / (f"{kernel}.bin" if x80 else f"{kernel}.rom")
+    measure_code = blocks is not None or screen is not None or upper_ram is not None
     if x80:
         symbols = image.with_suffix(".sym")
         pattern = r"^_main: EQU 0x([0-9A-Fa-f]+)[ \t]*$"
         flags = ["-O3", "--target=test"]
         if video:
             flags.append("--stack-top=0x8000")
-        if blocks is not None or screen is not None:
+        if measure_code:
             flags.append("--lst")
     else:
         symbols = image.with_suffix(".map")
@@ -506,10 +522,10 @@ def measure_kernel(compiler: Path, source: Path, kernel: str, expected: int, x80
     probe = work / "empty-main.rom"
     probe.write_bytes(data[:offset] + b"\xC9" + data[offset + 1:])
     empty_pc, empty_cycles, _ = run_kernel_rom(probe)
-    pc, cycles, _ = run_kernel_rom(image, blocks, screen, expected)
+    pc, cycles, _ = run_kernel_rom(image, blocks, screen, expected, upper_ram)
     if pc != empty_pc or cycles < empty_cycles:
         raise RuntimeError(f"{image.name}: normal and empty-main runs disagree")
-    code = executable_size(symbols, data, x80) if blocks is not None or screen is not None else None
+    code = executable_size(symbols, data, x80) if measure_code else None
     return len(data), cycles - empty_cycles, code
 
 
@@ -693,7 +709,51 @@ def write_payload(header, name: str, data: bytes) -> None:
     header.write("};\n")
 
 
-def run_decompression_benchmarks(x80: Path | None) -> tuple[list[str], bool]:
+def tile_fixture() -> tuple[bytes, bytes, bytes]:
+    rng = random.Random(8080)
+    cells = bytes(rng.randrange(256) for _ in range(32 * 32))
+    pixels = bytes(rng.randrange(16) for _ in range(64 * 8 * 8))
+    tiles = bytes(sum(((pixels[t * 64 + y * 8 + x] >> plane) & 1) << (7 - x)
+                      for x in range(8))
+                  for t in range(64) for plane in range(4) for y in range(8))
+    # Render the reference from color indices, not the packed tile bytes.
+    screen = bytearray(32768)
+    for y in range(256):
+        for x in range(256):
+            cell = cells[(y // 8) * 32 + x // 8]
+            row = 7 - y % 8 if cell & 64 else y % 8
+            color = pixels[(cell & 63) * 64 + row * 8 + x % 8]
+            if cell & 128:
+                color ^= 15
+            for plane in range(4):
+                if color & (1 << plane):
+                    screen[(3 - plane) * 8192 + (x // 8) * 256 + 255 - y] |= 128 >> (x % 8)
+    return cells, tiles, bytes(screen)
+
+
+def grid_fixture() -> tuple[bytes, bytes]:
+    rng = random.Random(606)
+    walls = bytearray(64 * 48)
+    for y in range(48):
+        for x in range(64):
+            walls[y * 64 + x] = x in (0, 63) or y in (0, 47) or rng.randrange(4) == 0
+    # Leave both exits from the starting cell open.
+    walls[65] = walls[66] = walls[129] = 0
+    # Use Dijkstra's algorithm as an independent reference for the FIFO search.
+    dist = [0xffff] * len(walls)
+    dist[65] = 0
+    pending = [(0, 1, 1)]
+    while pending:
+        cost, x, y = heapq.heappop(pending)
+        for nx, ny in ((x, y - 1), (x, y + 1), (x - 1, y), (x + 1, y)):
+            pos = ny * 64 + nx
+            if not walls[pos] and cost + 1 < dist[pos]:
+                dist[pos] = cost + 1
+                heapq.heappush(pending, (cost + 1, nx, ny))
+    return bytes(walls), struct.pack("<3072H", *dist)
+
+
+def run_complex_benchmarks(x80: Path | None) -> tuple[list[str], bool]:
     blocks = lz4_fixture()
     packed = [pack_lz4_block(block) for block in blocks]
     packed_size = sum(map(len, packed))
@@ -701,15 +761,19 @@ def run_decompression_benchmarks(x80: Path | None) -> tuple[list[str], bool]:
     screen = bytes(int(c, 16) for c in (SRC / "jpeg_colors.txt").read_text(encoding="ascii")
                    if not c.isspace())
     lines = [
-        "## Decompression workloads", "",
+        "## Complex workloads", "",
         f"- **LZ4 RAM-disk unpacker:** {packed_size:,} packed bytes to 65,536 bytes "
         "across four banks, checked byte for byte.",
         f"- **Fixed-point JPEG renderer:** {len(jpeg):,} packed bytes to a centered 48×32 "
         "picture using all four screen planes. The screenshot must match the hardware "
         "palette for every pixel, and at least 95% of the indices must match the FFmpeg reference.",
+        "- **Tile-map renderer:** 32×32 tiles with vertical flips and color inversion. "
+        "All 32,768 bytes of the four 256×256 screen planes are checked.",
+        "- **Grid pathfinder:** four-way breadth-first search on a 64×48 obstacle map. "
+        "All 3,072 distances are checked against Dijkstra's algorithm.",
         "",
         "V6CLANG runs at `-O2`; x80cc uses `-O3 --target=test`.",
-        "Full ROM includes packed data. Executable code includes startup and linked routines, "
+        "Full ROM includes input data. Executable code includes startup and linked routines, "
         "but excludes data. Cycles exclude startup, shutdown and entry overhead; "
         "JPEG cycles include display setup and raster settling.",
         "",
@@ -719,7 +783,7 @@ def run_decompression_benchmarks(x80: Path | None) -> tuple[list[str], bool]:
     fail = False
     with TemporaryDirectory(dir=BUILD) as directory:
         work = Path(directory)
-        for name in ("lz4_unpack.c", "jpeg_unpack.c"):
+        for name in ("lz4_unpack.c", "jpeg_unpack.c", "tile_map.c", "grid_path.c"):
             (work / name).write_bytes((SRC / name).read_bytes())
         with (work / "lz4_payload.h").open("w", encoding="ascii") as header:
             for bank, data in enumerate(packed):
@@ -730,9 +794,18 @@ def run_decompression_benchmarks(x80: Path | None) -> tuple[list[str], bool]:
             header.write(f"static const unsigned lz4_sizes[] = {{{sizes}}};\n")
         with (work / "jpeg_payload.h").open("w", encoding="ascii") as header:
             write_payload(header, "jpeg_data", jpeg)
-        for workload, stem, ramdisk, picture in (
-                ("LZ4 RAM-disk unpacker", "lz4_unpack", blocks, None),
-                ("Fixed-point JPEG renderer", "jpeg_unpack", None, screen)):
+        cells, tiles, planes = tile_fixture()
+        with (work / "tile_payload.h").open("w", encoding="ascii") as header:
+            write_payload(header, "tile_map", cells)
+            write_payload(header, "tiles", tiles)
+        walls, distances = grid_fixture()
+        with (work / "grid_payload.h").open("w", encoding="ascii") as header:
+            write_payload(header, "walls", walls)
+        for workload, stem, ramdisk, picture, upper_ram in (
+                ("LZ4 RAM-disk unpacker", "lz4_unpack", blocks, None, None),
+                ("Fixed-point JPEG renderer", "jpeg_unpack", None, screen, None),
+                ("Tile-map renderer", "tile_map", None, None, planes),
+                ("Grid pathfinder", "grid_path", None, None, distances)):
             source = work / f"{stem}.c"
             for name, compiler in (("V6CLANG", V6CLANG_CLANG), ("x80cc", x80)):
                 prefix = f"| {workload} | {name} |"
@@ -742,17 +815,18 @@ def run_decompression_benchmarks(x80: Path | None) -> tuple[list[str], bool]:
                 else:
                     try:
                         is_x80 = name == "x80cc"
-                        video = picture is not None
+                        video = picture is not None or upper_ram is not None
                         opt = "O3" if is_x80 else "O2"
                         rom = BUILD / f"{name.lower()}_{stem}_{opt}.rom"
                         _, baseline, _ = measure_kernel(
                             compiler, source, "k_none", 0, is_x80, work, video=video)
                         size, cycles, code = measure_kernel(
                             compiler, source, f"k_{stem}", 0, is_x80, work,
-                            blocks=ramdisk, screen=picture, video=video, keep_rom_as=rom)
+                            blocks=ramdisk, screen=picture, video=video, keep_rom_as=rom,
+                            upper_ram=upper_ram)
                         if code is None or cycles <= baseline:
                             raise RuntimeError("missing code size or invalid cycle count")
-                        if video:
+                        if picture is not None:
                             (BUILD / f"jpeg-{name.lower()}.bmp").write_bytes(
                                 (work / f"k_{stem}.bmp").read_bytes())
                         row = f"{prefix} {size:,} B | {code:,} B | {cycles - baseline:,} | PASS |"
@@ -905,8 +979,8 @@ def main() -> int:
     x80 = find_x80cc()
     kernel_lines, kernel_failed = run_x80_kernels(x80)
     lines.extend(kernel_lines)
-    decompression_lines, decompression_failed = run_decompression_benchmarks(x80)
-    lines.extend(decompression_lines)
+    complex_lines, complex_failed = run_complex_benchmarks(x80)
+    lines.extend(complex_lines)
     lines.append("## Reproducing")
     lines.append("")
     lines.append("```")
@@ -916,7 +990,7 @@ def main() -> int:
     REPORT.write_text("\n".join(lines), encoding="utf-8")
     print(f"\nWrote {REPORT}")
 
-    return 1 if fail or runtime_failed or kernel_failed or decompression_failed else 0
+    return 1 if fail or runtime_failed or kernel_failed or complex_failed else 0
 
 
 if __name__ == "__main__":

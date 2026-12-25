@@ -80,13 +80,15 @@ Subtracted `k_none` image sizes: V6CLANG -O2: 35 B, x80cc -O3: 436 B.
 
 **Geometric mean V6CLANG -O2 / x80cc -O3: 0.799x** across 30 kernels timed on both compilers (excluding compile-time-folded results).
 
-## Decompression workloads
+## Complex workloads
 
 - **LZ4 RAM-disk unpacker:** 35,378 packed bytes to 65,536 bytes across four banks, checked byte for byte.
 - **Fixed-point JPEG renderer:** 1,500 packed bytes to a centered 48×32 picture using all four screen planes. The screenshot must match the hardware palette for every pixel, and at least 95% of the indices must match the FFmpeg reference.
+- **Tile-map renderer:** 32×32 tiles with vertical flips and color inversion. All 32,768 bytes of the four 256×256 screen planes are checked.
+- **Grid pathfinder:** four-way breadth-first search on a 64×48 obstacle map. All 3,072 distances are checked against Dijkstra's algorithm.
 
 V6CLANG runs at `-O2`; x80cc uses `-O3 --target=test`.
-Full ROM includes packed data. Executable code includes startup and linked routines, but excludes data. Cycles exclude startup, shutdown and entry overhead; JPEG cycles include display setup and raster settling.
+Full ROM includes input data. Executable code includes startup and linked routines, but excludes data. Cycles exclude startup, shutdown and entry overhead; JPEG cycles include display setup and raster settling.
 
 | Workload | Compiler | Full ROM | Executable code | Cycles | Output check |
 |---|---|---:|---:|---:|---|
@@ -94,6 +96,10 @@ Full ROM includes packed data. Executable code includes startup and linked routi
 | LZ4 RAM-disk unpacker | x80cc | 35,981 B | 585 B | 7,415,772 | PASS |
 | Fixed-point JPEG renderer | V6CLANG | 5,184 B | 3,035 B | 75,222,056 | PASS |
 | Fixed-point JPEG renderer | x80cc | 5,346 B | 3,700 B | 91,712,924 | PASS |
+| Tile-map renderer | V6CLANG | 3,345 B | 273 B | 9,171,728 | PASS |
+| Tile-map renderer | x80cc | 3,369 B | 295 B | 9,931,280 | PASS |
+| Grid pathfinder | V6CLANG | 3,518 B | 446 B | 2,838,072 | PASS |
+| Grid pathfinder | x80cc | 3,328 B | 254 B | 3,333,116 | PASS |
 
 ## Reproducing
 

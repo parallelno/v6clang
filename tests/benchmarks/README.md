@@ -119,7 +119,7 @@ runner subtracts each ROM's startup and shutdown cycles measured with
 optimization level's `k_none` image size. The reported extra bytes include
 any kernel-specific data and padding, not just instructions.
 
-### Decompression workloads
+### Complex workloads
 
 The [LZ4 block decoder](src/lz4_unpack.c) benchmarks a real asset-loading
 workload separately from the upstream comparison. The runner packs four
@@ -144,9 +144,20 @@ for differences in rounding. It separately checks that the emulator screenshot
 uses the programmed RGB color at every picture pixel. Passing captures are
 saved as `build/jpeg-v6clang.bmp` and `build/jpeg-x80cc.bmp`.
 
-The runner keeps the latest LZ4 and JPEG ROMs directly in `build/` as
-`v6clang_lz4_unpack_O2.rom`, `v6clang_jpeg_unpack_O2.rom`,
-`x80cc_lz4_unpack_O3.rom`, and `x80cc_jpeg_unpack_O3.rom`.
+The [tile-map renderer](src/tile_map.c) draws 1,024 cells from 64 planar
+8×8 tiles. Each cell can flip its tile vertically and invert its four-bit
+colors. The runner renders a reference from the original pixel indices
+and compares every byte of screen RAM (`0x8000`–`0xFFFF`).
+
+The [grid pathfinder](src/grid_path.c) runs a four-way breadth-first search
+from `(1, 1)` on a 64×48 obstacle map with a solid border. The runner uses
+Dijkstra's algorithm to verify every 16-bit distance, including `0xFFFF`
+for walls and unreachable cells. Both new workloads use deterministic
+inputs and place the stack below the output buffer at `0x8000`.
+
+The runner keeps the latest ROMs directly in `build/` as
+`v6clang_<workload>_O2.rom` and `x80cc_<workload>_O3.rom`, where the
+workload is `lz4_unpack`, `jpeg_unpack`, `tile_map` or `grid_path`.
 The empty-main timing probes are not retained.
 
 The results report **full ROM** and **executable code** separately. Executable
@@ -154,7 +165,7 @@ code is the linked `.text` size for V6CLANG and the assembled instruction byte
 count for x80cc, including startup, shutdown and support routines but excluding
 compressed payloads and other data. Timing excludes startup, shutdown and empty
 entry overhead; the JPEG workload includes display setup and raster settling.
-Neither workload requires the upstream `kernels.c` fixture. Both run with
+None of these workloads requires the upstream `kernels.c` fixture. All run with
 V6CLANG even if the optional x80cc toolchain is absent.
 
 ## Adding a new compiler
