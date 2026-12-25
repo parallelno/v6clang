@@ -69,10 +69,10 @@ Subtracted `k_none` image sizes: V6CLANG -O2: 35 B, x80cc -O2: 252 B, x80cc -O3:
 | k_copy_dynamic | 95 B / 62,940 | 116 B / 81,612 | 116 B / 81,612 | 0.77x | `0x7F87` |
 | k_delta8 | 66 B / 47,936 | 60 B / 64,928 | 60 B / 63,136 | 0.76x | `0x009B` |
 | k_carry_mask | 71 B / 53,324 | 58 B / 61,084 | 58 B / 59,292 | 0.90x | `0x205B` |
-| k_bitreader | 91 B / 68,252 | 90 B / 103,964 | 90 B / 102,172 | 0.67x | `0x159E` |
+| k_bitreader | 90 B / 67,996 | 90 B / 103,964 | 90 B / 102,172 | 0.67x | `0x159E` |
 | k_state_dispatch | 188 B / 58,648 | 171 B / 69,020 | 171 B / 67,228 | 0.87x | `0x0766` |
 
-**Geometric mean V6CLANG -O2 / x80cc -O3: 0.830x** across 20 kernels timed on both compilers (excluding compile-time-folded results).
+**Geometric mean V6CLANG -O2 / x80cc -O3: 0.829x** across 20 kernels timed on both compilers (excluding compile-time-folded results).
 
 ## Decompression workloads
 
@@ -84,7 +84,7 @@ Full ROM includes packed data. Executable code includes startup and linked routi
 
 | Workload | Compiler | Full ROM | Executable code | Cycles | Output check |
 |---|---|---:|---:|---:|---|
-| LZ4 RAM-disk unpacker | V6CLANG | 36,025 B | 631 B | 7,119,936 | PASS |
+| LZ4 RAM-disk unpacker | V6CLANG | 36,024 B | 630 B | 7,119,396 | PASS |
 | LZ4 RAM-disk unpacker | x80cc | 35,981 B | 585 B | 7,415,772 | PASS |
 | Fixed-point JPEG renderer | V6CLANG | 4,696 B | 3,052 B | 75,366,460 | PASS |
 | Fixed-point JPEG renderer | x80cc | 5,346 B | 3,700 B | 91,712,924 | PASS |

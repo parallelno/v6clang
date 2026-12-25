@@ -250,6 +250,23 @@ saves 512 clocks over 64 refills. `k_bitreader` measured 91 B / 68,252 clocks
 with checksum `0x159E`, down from 93 B / 68,764 clocks. All other benchmark
 rows were unchanged. Six streams matched the reference at `-O2` and `-Os`.
 
+## 4G: Zero-extend a patched byte with LXI
+
+The 8080 encodes the low byte of an `LXI` immediate at the same offset as
+the byte in `MVI`. Replacing labelled `MVI E,0` and a later `MVI D,0` with
+`LXI D,0` keeps `STA label+1` writing only E's immediate. The high byte at
+`label+2` stays zero. The same layout applies to BC and HL.
+
+Combine after byte forwarding so `MOV A,E` still captures the position.
+Require a real, unpatched zero for the high byte. Between loads, permit only
+plain `MOV`, `SHLD` and `LXI` instructions that neither read the high byte
+nor overwrite either half, including through the pair.
+
+One `LXI` costs 3 bytes and 12 clocks versus 4 bytes and 16 clocks for two
+`MVI`s. Across 64 refills, `k_bitreader` fell from 91 B / 68,252 clocks to
+90 B / 67,996 clocks with checksum `0x159E`. The LZ4 executable fell from
+631 to 630 bytes and saved 540 clocks. The 20-kernel ratio reached 0.829x.
+
 Keep `k_memset` as a speed control: its larger image buys a substantial cycle
 advantage. Do not trade that away simply to match another compiler's size.
 No new comparison kernels, workload changes or stack-pointer streaming.

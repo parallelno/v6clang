@@ -235,6 +235,47 @@ static bool forwardPatchedByte(MachineInstr &Load, const MCSymbol *Slot,
   return false;
 }
 
+static bool combinePatchedByteLoads(MachineBasicBlock &Block,
+                                    const TargetRegisterInfo &TRI) {
+  using namespace V6Clang;
+  const auto &TII = *Block.getParent()->getSubtarget().getInstrInfo();
+  bool Changed = false;
+  for (MachineInstr &Load : Block) {
+    if (Load.getOpcode() != MVIr || Load.isBundled() || Load.getFlags() ||
+        !Load.getPreInstrSymbol() || Load.getPostInstrSymbol() ||
+        Load.getNumOperands() != 2 || !Load.memoperands_empty() ||
+        !Load.getOperand(1).isImm() || Load.getOperand(1).getImm() != 0 ||
+        Load.getOperand(1).getTargetFlags() != V6ClangII::MO_PATCH_IMM)
+      continue;
+    Register Low = Load.getOperand(0).getReg();
+    Register Pair = Low == E ? DE : Low == C ? BC : Low == L ? HL : NoRegister;
+    if (!Pair)
+      continue;
+    Register High = TRI.getSubReg(Pair, sub_hi);
+    for (auto Pos = std::next(Load.getIterator()); Pos != Block.instr_end(); ++Pos) {
+      if (Pos->isBundled() || Pos->getFlags() || Pos->getPreInstrSymbol() ||
+          Pos->getPostInstrSymbol() || Pos->readsRegister(High, &TRI))
+        break;
+      unsigned Op = Pos->getOpcode();
+      if (Op == MVIr && Pos->getNumOperands() == 2 && Pos->memoperands_empty() &&
+          Pos->getOperand(0).getReg() == High && Pos->getOperand(1).isImm() &&
+          !Pos->getOperand(1).getTargetFlags() && Pos->getOperand(1).getImm() == 0) {
+        Load.setDesc(TII.get(LXI));
+        Load.getOperand(0).setReg(Pair);
+        Pos->eraseFromParent();
+        Changed = true;
+        break;
+      }
+      if ((Op != MOVrr && Op != SHLD && Op != LXI) ||
+          Pos->modifiesRegister(High, &TRI) || Pos->modifiesRegister(Low, &TRI))
+        break;
+    }
+  }
+  if (Changed)
+    recomputeLivenessFlags(Block);
+  return Changed;
+}
+
 // Patch storage is private to this function. Keep facts local, invalidate
 // on indirect stores and never remove the labelled immediate itself.
 static bool forwardPatchSlots(MachineBasicBlock &MBB,
@@ -558,6 +599,9 @@ bool V6ClangRegValueForwarding::runOnMachineFunction(MachineFunction &MF) {
       if (MachineLoop *L = MLI.getLoopFor(&MBB))
         if (L->getHeader() == &MBB)
           Changed |= hoistLoopConstants(*L, *TRI);
+    if (MF.getRegInfo().tracksLiveness())
+      for (MachineBasicBlock &Block : MF)
+        Changed |= combinePatchedByteLoads(Block, *TRI);
   }
   return Changed;
 }
