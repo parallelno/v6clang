@@ -13,8 +13,8 @@
 # ELF-DAG: c_entry
 # ELF-DAG: asm_leaf
 
-# LINES-DAG: name: "c-entry.c"
-# LINES-DAG: name: "asm-leaf.asm"
+# LINES-DAG: name: "{{([^"]*[/\\])?}}c-entry.c"
+# LINES-DAG: name: "{{([^"]*[/\\])?}}asm-leaf.asm"
 
 # RELOCS: There are no relocations in this file.
 
