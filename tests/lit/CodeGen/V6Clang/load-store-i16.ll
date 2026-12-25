@@ -32,12 +32,11 @@ define i16 @load_ptr(ptr %p) {
 }
 
 ; CHECK-LABEL: store_ptr:
-; O72: addr=DE, val=HL → XCHG-wrapped; preserves both A and HL.
+; Neither the pointer nor the value survives the store.
 ; CHECK:       XCHG
 ; CHECK-NEXT:  MOV M, E
 ; CHECK-NEXT:  INX H
 ; CHECK-NEXT:  MOV M, D
-; CHECK-NEXT:  XCHG
 ; CHECK-NEXT:  RET
 define void @store_ptr(i16 %val, ptr %p) {
   store i16 %val, ptr %p

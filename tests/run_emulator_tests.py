@@ -7,6 +7,31 @@ from benchmarks.run_benchmarks import V6CLANG_CLANG, run_checked, run_kernel_rom
 
 
 CASES = {
+    "page_subobjects": (0, """
+        typedef unsigned char byte;
+        volatile byte halves[2][128] __attribute__((aligned(256)));
+        volatile unsigned banks[2][64] __attribute__((aligned(256)));
+        __attribute__((noinline)) unsigned put(byte i, unsigned value) {
+            halves[1][i & 127] = i;
+            halves[0][17 + (i & 31)] = i;
+            banks[1][i & 63] = value;
+            return value;
+        }
+        int main(void) {
+            halves[0][16] = halves[0][49] = 0xaa;
+            banks[0][63] = 0xbbcc;
+            for (unsigned i = 0; i < 256; ++i)
+                if (put(i, 0x5100u + i) != 0x5100u + i) return 1;
+            for (unsigned i = 0; i < 128; ++i)
+                if (halves[1][i] != 128 + i) return 2;
+            for (unsigned i = 0; i < 64; ++i)
+                if (banks[1][i] != 0x51c0u + i) return 3;
+            for (unsigned i = 0; i < 32; ++i)
+                if (halves[0][17 + i] != 224 + i) return 4;
+            return halves[0][16] != 0xaa || halves[0][49] != 0xaa ||
+                   banks[0][63] != 0xbbcc;
+        }
+    """),
     "volatile_sum_live_low_byte": (20100, """
         int main(void) {
             volatile int total = 0;

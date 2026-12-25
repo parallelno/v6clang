@@ -78,6 +78,13 @@ words or pointers. Doubling the low byte discards bit 7 automatically;
 smaller index masks must still be applied. An unrestricted 256-word table
 needs both address bytes and does not qualify for this shortcut.
 
+Loads and stores can also include a constant displacement within the page.
+For example, `halves[1][i & 127]` in an aligned `byte halves[2][128]`
+sets bit 7 of the index instead of adding a 16-bit address. A displacement
+that overlaps index bits needs an addition, not an OR. The highest possible
+start offset plus the transfer width must not exceed 256. Word stores
+restore the exchanged register pairs when the caller still needs them.
+
 Alignment is opt-in and can add up to 255 bytes of padding per object.
 A linker window only guarantees containment, not a zero low byte. Neither
 window placement nor an observed address in a link map is a substitute

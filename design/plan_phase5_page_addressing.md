@@ -1,6 +1,6 @@
 # Phase 5: Page-relative addressing on the 8080
 
-Status: P1 implemented and verified; P2/P3 pending. Baseline `f760b19`.
+Status: P1 and P2 implemented; P3 pending. Baseline `f760b19`.
 P1-P3 are implementation priorities,
 not compiler options. Keep the existing ABI, object placement and C semantics.
 
@@ -82,7 +82,7 @@ explicitly aligned experiments. Keep each milestone independently testable.
 4. Reject unknown high bits, signed negative indices, non-page bases and
    unrestricted 256-word tables. Run P1 checks before extending the matcher.
 
-### Step 3.3 - P2: stores and subobjects [ ]
+### Step 3.3 - P2: stores and subobjects [x]
 
 Test stores first: P1 may already cover them. Only adjust pair allocation
 or load/store planning if the new address increases spills. Exercise the
@@ -114,7 +114,7 @@ base additions, pointer comparisons or reloads, not cheap `INX` in isolation.
   aliasing and carry across boundaries. Retain a full-width step at exits
   when required. Reject if the proof or cost model is insufficient.
 
-### Step 3.5 - Build, mirror and run targeted lit tests [P1 complete]
+### Step 3.5 - Build, mirror and run targeted lit tests [P1/P2 complete]
 
 Follow the [build guide](../docs/V6ClangBuildGuide.md) and repository
 [mirror script](../scripts/sync_llvm_mirror.ps1) for each milestone.
@@ -123,7 +123,7 @@ Run the byte-addressing and [page-loop](../tests/lit/CodeGen/V6Clang/page-and-bi
 tests with `-verify-machineinstrs` at both optimization levels. Inspect
 relocations with `llvm-objdump` and compare final instructions, not just IR.
 
-### Step 3.6 - Integration, regression and documentation [P1 complete]
+### Step 3.6 - Integration, regression and documentation [P1/P2 complete]
 
 * Add a focused [feature test](../tests/features/) with typed and independent
   reference accesses in separate translation units. Check all 256 byte
@@ -181,6 +181,26 @@ matrix passed on V6CLANG and both x80cc levels, including the new checksums.
 All 201 lit tests passed. Instead of a separate feature directory, the
 [emulator suite](../tests/run_emulator_tests.py) checks every byte index
 against a masked read and a full two-page read at five optimization levels.
+
+### P2 implementation results
+
+Compared with `70e2a6a`, the selector now accounts for positive symbol
+addends, fixed page offsets and biases folded into masked word indices.
+It checks the widest selected transfer before folding a bias. An upper-half
+byte lookup or store is 7 bytes; a word store at `banks[1][i & 63]` that
+returns its input is 12 bytes without spills. A plain masked word store
+fell from 10 to 9 bytes by skipping a dead register exchange. Live halves
+still force restoration. The page word lookup also passes machine verification
+when the incoming HL is undefined and both halves are dead.
+
+The reduced 27-kernel matrix showed `k_page_records` at 207 B / 30,540
+clocks (down 1 B / 112 clocks). JPEG fell from 4,696 to 4,693 ROM bytes
+and from 75,366,460 to 75,359,944 clocks. Other benchmark rows were
+unchanged, including the already optimized P1 word kernels. The emulator
+subobject test writes all 256 byte indices, checks both word bytes and
+neighbor sentinels, and verifies the returned value at five optimization
+levels. Assembly controls cover offset 255, a crossing word, a crossing
+byte range and an addend of 256.
 
 ### Benchmark assessment
 

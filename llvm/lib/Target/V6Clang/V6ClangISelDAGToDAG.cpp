@@ -46,10 +46,49 @@ static SDValue getZeroExtendedByte(SDValue V) {
   return SDValue();
 }
 
-static SDValue selectPageOffset(SelectionDAG &DAG, SDValue Index,
-                                const SDLoc &DL) {
-  if (SDValue Byte = getZeroExtendedByte(Index))
-    return Byte;
+static unsigned pageAccessWidth(SDNode *Addr) {
+  unsigned Width = 1;
+  for (auto I = Addr->use_begin(), E = Addr->use_end(); I != E; ++I) {
+    SDNode *User = *I;
+    if (!User->isMachineOpcode())
+      return 0;
+    switch (User->getMachineOpcode()) {
+    case V6Clang::V6CLANG_LOAD8_P:
+      break;
+    case V6Clang::V6CLANG_LOAD16_P:
+      Width = 2;
+      break;
+    case V6Clang::V6CLANG_STORE16_P:
+      Width = 2;
+      [[fallthrough]];
+    case V6Clang::V6CLANG_STORE8_P:
+    case V6Clang::V6CLANG_STORE8_IMM_P:
+      if (I.getOperandNo() != 1)
+        return 0;
+      break;
+    default:
+      return 0;
+    }
+  }
+  return Width;
+}
+
+static SDValue selectPageOffset(SelectionDAG &DAG, SDNode *Addr, SDValue Index,
+                                unsigned Bias, const SDLoc &DL) {
+  if (!Bias) {
+    if (SDValue Byte = getZeroExtendedByte(Index))
+      return Byte;
+    // A flat array's upper half can canonicalize to zext(i) | 128.
+    if (Index.getOpcode() == ISD::OR && Index.hasOneUse()) {
+      auto *Bits = dyn_cast<ConstantSDNode>(Index.getOperand(1));
+      SDValue Byte = getZeroExtendedByte(Index.getOperand(0));
+      if (Byte && Bits && Bits->getZExtValue() <= 255 &&
+          pageAccessWidth(Addr) == 1) {
+        SDValue Imm = DAG.getTargetConstant(Bits->getZExtValue(), DL, MVT::i8);
+        return SDValue(DAG.getMachineNode(V6Clang::ORI, DL, MVT::i8, Byte, Imm), 0);
+      }
+    }
+  }
 
   bool Double = Index.getOpcode() == V6ClangISD::SHL16_DAD;
   if (Double) {
@@ -61,6 +100,19 @@ static SDValue selectPageOffset(SelectionDAG &DAG, SDValue Index,
   // Legalization can leave the mask either above or below the extension.
   if (SDValue Byte = getZeroExtendedByte(Index))
     Index = Byte;
+  // A subscript bias can also be folded into the index before scaling.
+  if (Double && !Bias && Index.getResNo() == 0 && Index.hasOneUse() &&
+      (Index.getOpcode() == V6ClangISD::ORF_IMM ||
+       Index.getOpcode() == V6ClangISD::ADDF_IMM)) {
+    SDValue Src = Index.getOperand(0);
+    unsigned Offset = Index.getConstantOperandVal(1);
+    if (Src.getResNo() != 0 || Src.getOpcode() != V6ClangISD::ANDF_IMM ||
+        (Index.getOpcode() == V6ClangISD::ORF_IMM &&
+         (Src.getConstantOperandVal(1) & Offset)))
+      return {};
+    Bias = Offset * 2;
+    Index = Src;
+  }
   if (Index.getResNo() != 0 || (Index.getOpcode() != ISD::AND &&
                                 Index.getOpcode() != V6ClangISD::ANDF_IMM))
     return {};
@@ -69,25 +121,41 @@ static SDValue selectPageOffset(SelectionDAG &DAG, SDValue Index,
   if (!Mask || Mask->getZExtValue() > Limit)
     return {};
 
-  // Byte doubling discards bit 7. Keep smaller masks and any other
-  // users of the original masked value (including its flags) intact.
+  unsigned Max = Mask->getZExtValue() << Double;
+  if (Bias) {
+    unsigned Width = pageAccessWidth(Addr);
+    if (!Width || Bias + Max + Width > 256)
+      return {};
+  }
+  bool UseOr = (Bias & Max) == 0;
+  if (!UseOr && Addr->getOpcode() == ISD::OR)
+    return {};
+
+  // Doubling discards bit 7. OR can supply the remaining bits cleared
+  // by the mask, e.g. (i & 127) + 128 becomes i | 128.
+  bool NeedMask = (Mask->getZExtValue() | (Bias >> Double)) != Limit;
   SDValue Lo = Index.getOperand(0);
   if (Lo.getValueType() == MVT::i16) {
-    if (Mask->getZExtValue() != Limit && !Index.hasOneUse())
+    if (NeedMask && !Index.hasOneUse())
       return {};
     Lo = Lo.getOpcode() == ISD::BUILD_PAIR
              ? Lo.getOperand(0)
              : DAG.getTargetExtractSubreg(V6Clang::sub_lo, DL, MVT::i8, Lo);
-    if (Mask->getZExtValue() != Limit) {
+    if (NeedMask) {
       SDValue Imm = DAG.getTargetConstant(Mask->getZExtValue(), DL, MVT::i8);
       Lo = SDValue(DAG.getMachineNode(V6Clang::ANI, DL, MVT::i8, Lo, Imm), 0);
     }
-  } else if (Mask->getZExtValue() != Limit || !Index.hasOneUse()) {
+  } else if (NeedMask || !Index.hasOneUse()) {
     Lo = Index;
   }
-  if (!Double)
-    return Lo;
-  return SDValue(DAG.getMachineNode(V6Clang::ADDr, DL, MVT::i8, Lo, Lo), 0);
+  if (Double)
+    Lo = SDValue(DAG.getMachineNode(V6Clang::ADDr, DL, MVT::i8, Lo, Lo), 0);
+  if (Bias) {
+    SDValue Imm = DAG.getTargetConstant(Bias, DL, MVT::i8);
+    unsigned Opc = UseOr ? V6Clang::ORI : V6Clang::ADI;
+    Lo = SDValue(DAG.getMachineNode(Opc, DL, MVT::i8, Lo, Imm), 0);
+  }
+  return Lo;
 }
 
 void V6ClangDAGToDAGISel::Select(SDNode *N) {
@@ -392,22 +460,23 @@ void V6ClangDAGToDAGISel::Select(SDNode *N) {
     if (isa<ConstantSDNode>(Index) || Index.getOpcode() == V6ClangISD::Wrapper)
       std::swap(Base, Index);
     SDValue Page;
+    unsigned Bias;
     if (auto *C = dyn_cast<ConstantSDNode>(Base)) {
-      if (C->getZExtValue() & 255)
-        break;
+      Bias = C->getZExtValue() & 255;
       Page = CurDAG->getTargetConstant(C->getZExtValue() >> 8, DL, MVT::i8);
     } else if (Base.getOpcode() == V6ClangISD::Wrapper) {
       auto *GA = dyn_cast<GlobalAddressSDNode>(Base.getOperand(0));
-      if (!GA || GA->getOffset() != 0 || GA->getTargetFlags() ||
-          GA->getAddressSpace() ||
+      if (!GA || GA->getOffset() < 0 || GA->getOffset() > 255 ||
+          GA->getTargetFlags() || GA->getAddressSpace() ||
           GA->getGlobal()->getPointerAlignment(CurDAG->getDataLayout()) < Align(256))
         break;
+      Bias = GA->getOffset();
       Page = CurDAG->getTargetGlobalAddress(GA->getGlobal(), DL, MVT::i8, 0,
                                             V6ClangII::MO_HI8);
     } else {
       break;
     }
-    SDValue Lo = selectPageOffset(*CurDAG, Index, DL);
+    SDValue Lo = selectPageOffset(*CurDAG, N, Index, Bias, DL);
     if (!Lo)
       break;
     ReplaceNode(N, CurDAG->getMachineNode(V6Clang::V6CLANG_PAGE_ADDR, DL,

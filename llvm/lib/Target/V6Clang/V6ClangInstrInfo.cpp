@@ -2262,7 +2262,10 @@ bool V6ClangInstrInfo::expandPostRAPseudo(MachineInstr &MI) const {
       bool ALive = UseA && !isRegDeadAtMI(V6Clang::A, MI, MBB, &RI);
       if (ALive)
         BuildMI(MBB, MI, DL, get(V6Clang::PUSH)).addReg(V6Clang::PSW);
-      emitXCHG();
+      MachineInstr *Swap = BuildMI(MBB, MI, DL, get(V6Clang::XCHG));
+      if (isRegDeadAtMI(V6Clang::H, MI, MBB, &RI) &&
+          isRegDeadAtMI(V6Clang::L, MI, MBB, &RI))
+        markXchgUseUndef(Swap, V6Clang::HL);
       emitMOVrM(Tmp);
       emitINXHL();
       emitMOVrM(V6Clang::H);
@@ -2575,7 +2578,7 @@ bool V6ClangInstrInfo::expandPostRAPseudo(MachineInstr &MI) const {
         emitDCX(V6Clang::DE);
     } else if (AddrReg == V6Clang::DE) {
       // Rows 3a/3b: addr=DE, val ∈ {HL, BC}.
-      //   XCHG; MOV M, lo; INX H; MOV M, hi; XCHG; (DCX D if DE live)
+      //   XCHG; MOV M, lo; INX H; MOV M, hi; [XCHG; [DCX D]]
       // For val=HL: after leading XCHG, HL = address, DE = orig HL.
       //   Body stores mem[address] = E (= L_orig = lo of val),
       //   mem[address+1] = D (= H_orig = hi of val). Trailing XCHG
@@ -2589,12 +2592,19 @@ bool V6ClangInstrInfo::expandPostRAPseudo(MachineInstr &MI) const {
         StoreLo = ValLo;
         StoreHi = ValHi;
       }
-      emitXCHG();
+      bool HLDead = isRegDeadAtMI(V6Clang::H, MI, MBB, &RI) &&
+                    isRegDeadAtMI(V6Clang::L, MI, MBB, &RI);
+      bool DEDead = isRegDeadAtMI(V6Clang::D, MI, MBB, &RI) &&
+                    isRegDeadAtMI(V6Clang::E, MI, MBB, &RI);
+      MachineInstr *Swap = BuildMI(MBB, MI, DL, get(V6Clang::XCHG));
+      if (HLDead && ValReg != V6Clang::HL)
+        markXchgUseUndef(Swap, V6Clang::HL);
       emitMOVMr(StoreLo);
       emitINXHL();
       emitMOVMr(StoreHi);
-      emitXCHG();
-      if (!isRegDeadAtMI(V6Clang::DE, MI, MBB, &RI))
+      if (!HLDead || !DEDead)
+        emitXCHG();
+      if (!DEDead)
         emitDCX(V6Clang::DE);
     } else if (ValReg != V6Clang::BC) {
       // Row 5: addr=BC, val ∈ {HL, DE}.

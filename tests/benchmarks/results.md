@@ -71,7 +71,7 @@ Subtracted `k_none` image sizes: V6CLANG -O2: 35 B, x80cc -O3: 244 B.
 | k_state_dispatch | 188 B / 58,648 | 171 B / 67,228 | 0.87x | `0x0766` |
 | k_page_word_lookup | 98 B / 75,452 | 106 B / 104,600 | 0.72x | `0xFB00` |
 | k_page_word_store | 96 B / 91,704 | 105 B / 137,292 | 0.67x | `0xE780` |
-| k_page_records | 208 B / 30,652 | 217 B / 36,288 | 0.84x | `0x8EF8` |
+| k_page_records | 207 B / 30,540 | 217 B / 36,288 | 0.84x | `0x8EF8` |
 | k_page_tiles | 163 B / 1,039,492 | 165 B / 1,308,328 | 0.79x | `0x6E00` |
 
 **Geometric mean V6CLANG -O2 / x80cc -O3: 0.887x** across 26 kernels timed on both compilers (excluding compile-time-folded results).
@@ -88,7 +88,7 @@ Full ROM includes packed data. Executable code includes startup and linked routi
 |---|---|---:|---:|---:|---|
 | LZ4 RAM-disk unpacker | V6CLANG | 36,024 B | 630 B | 7,119,396 | PASS |
 | LZ4 RAM-disk unpacker | x80cc | 35,981 B | 585 B | 7,415,772 | PASS |
-| Fixed-point JPEG renderer | V6CLANG | 4,696 B | 3,052 B | 75,366,460 | PASS |
+| Fixed-point JPEG renderer | V6CLANG | 4,693 B | 3,049 B | 75,359,944 | PASS |
 | Fixed-point JPEG renderer | x80cc | 5,346 B | 3,700 B | 91,712,924 | PASS |
 
 ## Reproducing

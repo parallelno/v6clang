@@ -105,6 +105,96 @@ unsigned spans_pages(byte i) { return wider[i]; }
 // PAGE: LXI {{[BDH]}}, plain
 unsigned unaligned_word(byte i) { return plain[i & 127]; }
 
+extern volatile byte halves[2][128] __attribute__((aligned(256)));
+extern volatile unsigned banks[2][64] __attribute__((aligned(256)));
+
+// PAGE-LABEL: upper_byte:
+// PAGE-NOT: ANI
+// PAGE: ORI 0x80
+// PAGE-NEXT: MOV L, A
+// PAGE-NEXT: MVI H, >(halves)
+// PAGE-NEXT: MOV A, M
+byte upper_byte(byte i) { return halves[1][i & 127]; }
+
+// PAGE-LABEL: upper_store:
+// PAGE: ORI 0x80
+// PAGE-NEXT: MOV L, A
+// PAGE-NEXT: MVI H, >(halves)
+// PAGE-NEXT: MOV M, B
+void upper_store(byte i, byte v) { halves[1][i & 127] = v; }
+
+// PAGE-LABEL: biased_imm:
+// PAGE: ANI 0x1f
+// PAGE-NEXT: ADI 0x11
+// PAGE-NEXT: MOV L, A
+// PAGE-NEXT: MVI H, >(halves)
+// PAGE-NEXT: MVI M, 0x2a
+void biased_imm(byte i) { halves[0][17 + (i & 31)] = 42; }
+
+// PAGE-LABEL: upper_word:
+// PAGE: ADD A
+// PAGE-NEXT: ORI 0x80
+// PAGE-NEXT: MOV E, A
+// PAGE-NEXT: MVI D, >(banks)
+// PAGE-NOT: PUSH
+// PAGE: MOV M, E
+// PAGE-NEXT: INX H
+// PAGE-NEXT: MOV M, D
+// PAGE-NEXT: XCHG
+// PAGE-NEXT: RET
+unsigned upper_word(byte i, unsigned v) {
+    banks[1][i & 63] = v;
+    return v;
+}
+
+// PAGE-LABEL: store_word:
+// PAGE: ADD A
+// PAGE-NEXT: MOV E, A
+// PAGE-NEXT: MVI D, >(words)
+// PAGE-NEXT: XCHG
+// PAGE-NEXT: MOV M, E
+// PAGE-NEXT: INX H
+// PAGE-NEXT: MOV M, D
+// PAGE-NEXT: RET
+void store_word(byte i, unsigned v) { words[i & 127] = v; }
+
+// PAGE-LABEL: biased_word:
+// PAGE: ANI 0x1f
+// PAGE-NEXT: ADD A
+// PAGE-NEXT: ADI 0x10
+// PAGE-NEXT: MOV E, A
+// PAGE-NEXT: MVI D, >(words)
+void biased_word(byte i, unsigned v) { words[8 + (i & 31)] = v; }
+
+// PAGE-LABEL: flat_upper:
+// PAGE: ORI 0x80
+// PAGE-NEXT: MOV L, A
+// PAGE-NEXT: MVI H, >(page)
+byte flat_upper(byte i) { return page[128 + (i & 127)]; }
+
+extern byte pages[2][256] __attribute__((aligned(256)));
+
+// PAGE-LABEL: next_page:
+// PAGE-NOT: >(pages)
+// PAGE: LXI {{[BDH]}}, pages+256
+byte next_page(byte i) { return pages[1][i & 31]; }
+
+// PAGE-LABEL: fixed_upper:
+// PAGE: ORI 0x80
+// PAGE-NEXT: MOV L, A
+// PAGE-NEXT: MVI H, 0x70
+// PAGE-NEXT: MOV M, B
+void fixed_upper(byte i, byte v) { ((volatile byte *)0x7080)[i & 127] = v; }
+
+// PAGE-LABEL: crossing_byte:
+// PAGE: LXI {{[BDH]}}, 0x7081
+// PAGE: DAD
+void crossing_byte(byte i, byte v) { ((volatile byte *)0x7081)[i & 127] = v; }
+
+// PAGE-LABEL: crossing_word:
+// PAGE: DAD H
+void crossing_word(byte i, unsigned v) { ((volatile unsigned *)0x7081)[i & 63] = v; }
+
 // CHECK-LABEL: copy_bytes:
 // CHECK: RZ
 // CHECK: DCX B
