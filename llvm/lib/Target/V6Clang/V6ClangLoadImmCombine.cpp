@@ -22,6 +22,7 @@
 
 #include "V6Clang.h"
 #include "MCTargetDesc/V6ClangMCTargetDesc.h"
+#include "llvm/CodeGen/LivePhysRegs.h"
 #include "llvm/CodeGen/MachineFunctionPass.h"
 // Note: we only need the numeric value of V6ClangII::MO_PATCH_IMM, and
 // deliberately avoid including V6ClangInstrInfo.h to keep this pass's
@@ -453,7 +454,7 @@ bool V6ClangLoadImmCombine::processBlock(MachineBasicBlock &MBB) {
 
   initFromPredecessor(MBB);
   dropEntryValuesNotLiveIn(MBB, TRI);
-  seedPredecessorValues(MBB);
+  bool Seeded = seedPredecessorValues(MBB);
 
   for (MachineInstr &MI : llvm::make_early_inc_range(MBB)) {
     invalidateUndefUses(MI);
@@ -668,6 +669,11 @@ bool V6ClangLoadImmCombine::processBlock(MachineBasicBlock &MBB) {
       invalidate(V6Clang::A);
   }
 
+  if (Changed && MBB.getParent()->getRegInfo().tracksLiveness()) {
+    if (Seeded && recomputeLiveIns(MBB))
+      recomputeLivenessFlags(**MBB.pred_begin());
+    recomputeLivenessFlags(MBB);
+  }
   return Changed;
 }
 

@@ -1,4 +1,4 @@
-; RUN: llc -march=v6clang < %s | FileCheck %s
+; RUN: llc -march=v6clang -verify-machineinstrs < %s | FileCheck %s
 
 ; Test V6ClangLoadImmCombine: MVI instructions should be replaced when the
 ; value is already available in another register (??? MOV) or the register

@@ -1,3 +1,4 @@
+; RUN: llc -march=v6clang -verify-machineinstrs -stop-before=v6clang-loadstore-opt < %s -o %t.mir
 ; RUN: llc -march=v6clang < %s | FileCheck %s
 
 ; Test V6ClangLoadImmCombine cross-block value seeding: after a zero-test
