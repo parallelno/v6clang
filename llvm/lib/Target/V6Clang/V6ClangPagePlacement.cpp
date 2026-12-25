@@ -20,6 +20,9 @@ using namespace llvm;
 namespace {
 static cl::opt<bool> ReportPages("v6clang-report-page-placement",
     cl::desc("Report ranked V6CLANG page placement candidates"), cl::Hidden);
+static cl::opt<bool> AutoPages("v6clang-auto-page-placement",
+    cl::desc("Align hot internal arrays for V6CLANG page addressing"),
+    cl::init(false));
 
 struct Candidate {
   GlobalVariable *Object;
@@ -29,7 +32,7 @@ struct Candidate {
 static SmallVector<Candidate> rankCandidates(Module &M) {
   MapVector<GlobalVariable *, uint64_t> Counts;
   for (Function &F : M) {
-    if (F.isDeclaration() || F.hasOptNone() || F.hasOptSize())
+    if (F.isDeclaration() || F.hasOptNone() || (F.hasOptSize() && !AutoPages))
       continue;
     SmallVector<std::pair<GlobalVariable *, BasicBlock *>, 8> Sites;
     for (BasicBlock &BB : F) {
@@ -102,13 +105,44 @@ public:
 
 char V6ClangPagePlacement::ID = 0;
 
-bool V6ClangPagePlacement::runOnModule(Module &M) {
-  if (ReportPages)
-    for (auto C : rankCandidates(M))
+static bool alignCandidates(Module &M, const TargetMachine &TM) {
+  auto Ranked = rankCandidates(M);
+  auto WholePages = [&](GlobalVariable *GV) {
+    return !TM.getDataSections() &&
+           TargetLoweringObjectFile::getKindForGlobal(GV, TM).isBSS() &&
+           isAligned(Align(256), M.getDataLayout().getTypeAllocSize(GV->getValueType()));
+  };
+  // Whole-page arrays placed together pay for just one leading gap.
+  // Compare that group with the cost of promoting each array separately.
+  uint64_t GroupScore = 0;
+  for (auto C : Ranked)
+    if (WholePages(C.Object))
+      GroupScore = SaturatingAdd(GroupScore, C.Score);
+
+  bool Changed = false;
+  for (auto C : Ranked) {
+    // Worst-case crt0 clearing cost versus one avoided LXI + DAD per site.
+    uint64_t Score = WholePages(C.Object) ? GroupScore : C.Score;
+    bool Promote = AutoPages && C.Score && Score > (255 * 56) / 24;
+    if (ReportPages)
       errs() << "V6CLANG page candidate: " << C.Object->getName()
-             << " score=" << C.Score << '\n';
+             << " score=" << C.Score << (Promote ? " aligned" : "") << '\n';
+    if (!Promote)
+      continue;
+    C.Object->setAlignment(Align(256));
+    if (WholePages(C.Object)) {
+      C.Object->removeFromParent();
+      M.insertGlobalVariable(M.global_begin(), C.Object);
+    }
+    Changed = true;
+  }
+  return Changed;
+}
+
+bool V6ClangPagePlacement::runOnModule(Module &M) {
+  bool Changed = (ReportPages || AutoPages) && alignCandidates(M, TM);
   if (TM.getDataSections())
-    return false;
+    return Changed;
 
   // The input section already starts on its strictest alignment. A short
   // prefix before its first anchor would force a second alignment gap.
@@ -123,7 +157,7 @@ bool V6ClangPagePlacement::runOnModule(Module &M) {
     Align A = M.getDataLayout().getPreferredAlign(&GV);
     if (A >= Align(256)) {
       if (isAligned(A, Bytes))
-        return false;
+        return Changed;
       for (auto *Filler : Prefix) {
         Filler->removeFromParent();
         M.insertGlobalVariable(Filler);
@@ -131,11 +165,11 @@ bool V6ClangPagePlacement::runOnModule(Module &M) {
       return true;
     }
     if (A != Align(1))
-      return false;
+      return Changed;
     Prefix.push_back(&GV);
     Bytes += M.getDataLayout().getTypeAllocSize(GV.getValueType());
   }
-  return false;
+  return Changed;
 }
 
 ModulePass *llvm::createV6ClangPagePlacementPass(const TargetMachine &TM) {

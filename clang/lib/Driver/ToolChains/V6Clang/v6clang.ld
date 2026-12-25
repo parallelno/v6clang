@@ -4,6 +4,7 @@
  * The user can override it with their own `-T script.ld`, or tweak
  * specific symbols with e.g.:
  *   -Wl,--defsym=__stack_top=0xF000   (move initial SP)
+ *   -Wl,--defsym=__stack_size=0x100   (reserve 256 bytes below SP)
  *   -Wl,--defsym=__entry=myStart      (use a function other than `main`)
  *
  * Memory map:
@@ -31,7 +32,13 @@ SECTIONS {
   }
   .bss    : { *(.bss .bss.* COMMON) }
   __bss_end = .;
-  __stack_top = 0x0000;
+  PROVIDE(__stack_top = 0x0000);
+  /* At minimum crt0 pushes the return address of __entry. */
+  PROVIDE(__stack_size = 2);
+  ASSERT(__stack_top <= 0xFFFF && __stack_size >= 2 &&
+         __stack_size <= 0x10000 &&
+         __bss_end + __stack_size <= (__stack_top == 0 ? 0x10000 : __stack_top),
+         "V6CLANG image overlaps stack or exceeds 16-bit memory")
   /* Default C entry alias.  Override with -Wl,--defsym=__entry=myStart.
    * PROVIDE is a no-op when --defsym already defines __entry. */
   PROVIDE(__entry = main);

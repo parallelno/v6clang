@@ -99,7 +99,20 @@ whether the within-tile bits of the next pointer are zero. For example,
 Short nested byte streams with a row pointer and no competing word
 recurrence can use a byte countdown instead of holding an end pointer.
 
-Alignment is opt-in and can add up to 255 bytes of padding per object.
+The Clang driver enables automatic page placement at `-O2`. Use
+`-mno-v6clang-auto-page-placement` to disable it, or
+`-mv6clang-auto-page-placement` to request it at another optimized level.
+`-mllvm -v6clang-report-page-placement` prints the candidate ranking.
+Weights are based on static block frequencies, not measured trip counts.
+The policy considers internal zero-initialized arrays with directly
+indexed byte accesses in loops. Shared index extensions, ordinary
+pointer walks, external objects and custom sections do not qualify.
+
+Each new alignment can cost up to 255 bytes. The compiler compares the
+estimated address arithmetic savings against startup clearing time,
+grouping whole-page arrays in shared BSS. It moves byte-aligned fillers
+out of the gap before the first anchor. Manual `aligned(256)` requests
+remain binding regardless of the automatic placement option.
 A linker window only guarantees containment, not a zero low byte. Neither
 window placement nor an observed address in a link map is a substitute
 for a compiler-visible alignment guarantee.
@@ -108,6 +121,19 @@ for a compiler-visible alignment guarantee.
 
 `crt0` sets `SP = __stack_top` before calling `__entry`. The default value
 `0x0000` causes the first `PUSH` to wrap SP to `0xFFFE` (top of RAM).
+The default linker script reserves `__stack_size` below that address.
+Its default of two bytes covers only the startup call. Specify the
+program's required stack space, e.g. `-Wl,--defsym=__stack_size=0x100`.
+Runtime stack depth and fixed-address buffers outside the linked image
+are not inferred. Use a suitable stack boundary or a custom memory map.
+
+If the image plus that reservation does not fit, the driver can retry
+ordinary file-based compile-and-link jobs once with automatic alignment
+disabled. It recompiles temporary objects rather than changing addresses
+assumed by generated code. Prebuilt objects, stdin and saved intermediate
+objects cannot be recompiled this way. Rebuild those with the opt-out
+if needed. Custom linker scripts must enforce their own limits.
+
 To place the stack elsewhere, override the symbol at link time:
 
 ```bash

@@ -16,6 +16,7 @@
 #include "llvm/ADT/SmallString.h"
 #include "llvm/Option/ArgList.h"
 #include "llvm/Support/FileSystem.h"
+#include "llvm/Support/MemoryBuffer.h"
 #include "llvm/Support/Path.h"
 
 using namespace clang;
@@ -23,6 +24,62 @@ using namespace clang::driver;
 using namespace clang::driver::toolchains;
 using namespace clang::driver::tools;
 using namespace llvm::opt;
+
+namespace {
+// Only retry compiler-generated temporary objects. A prebuilt object may
+// already contain high-byte relocations and must never be realigned by lld.
+class PageLinkCommand final : public Command {
+  SmallVector<const Command *, 4> Compiles;
+  const char *Log;
+  const char *Stdout;
+
+public:
+  PageLinkCommand(const Command &Link, ArrayRef<const Command *> Jobs,
+                  const char *Log, const char *Stdout)
+      : Command(Link), Compiles(Jobs), Log(Log), Stdout(Stdout) {}
+
+  int Execute(ArrayRef<std::optional<StringRef>> Redirects, std::string *ErrMsg,
+              bool *ExecutionFailed) const override {
+    if (!Redirects.empty())
+      return Command::Execute(Redirects, ErrMsg, ExecutionFailed);
+    // Do not publish a failed attempt's map when the user requests -Map=-.
+    int Result = Command::Execute({std::nullopt, StringRef(Stdout), StringRef(Log)},
+                                  ErrMsg, ExecutionFailed);
+    if (Result < 0)
+      return Result;
+    auto Output = llvm::MemoryBuffer::getFile(Log);
+    auto Map = llvm::MemoryBuffer::getFile(Stdout);
+    if (!Output || !Map) {
+      llvm::errs() << "cannot read V6CLANG linker output: "
+                   << (!Output ? Output.getError() : Map.getError()).message()
+                   << '\n';
+      return Result ? Result : 1;
+    }
+    StringRef Text = (*Output)->getBuffer();
+    if (Result != 1 ||
+        !Text.contains("V6CLANG image overlaps stack or exceeds 16-bit memory")) {
+      llvm::outs() << (*Map)->getBuffer();
+      llvm::errs() << Text;
+      return Result;
+    }
+
+    llvm::errs() << "V6CLANG: image does not fit; retrying without automatic "
+                    "page placement\n";
+    for (const Command *Job : Compiles) {
+      Command Compact(*Job);
+      ArgStringList Args = Job->getArguments();
+      for (const char *&Arg : Args)
+        if (StringRef(Arg) == "-v6clang-auto-page-placement")
+          Arg = "-v6clang-auto-page-placement=false";
+      Compact.replaceArguments(std::move(Args));
+      Result = Compact.Execute(Redirects, ErrMsg, ExecutionFailed);
+      if (Result)
+        return Result;
+    }
+    return Command::Execute(Redirects, ErrMsg, ExecutionFailed);
+  }
+};
+} // namespace
 
 /// Search a list of candidate paths for the first one that exists.
 /// Returns empty string if none exist.
@@ -113,13 +170,6 @@ void v6clang::Linker::ConstructJob(Compilation &C, const JobAction &JA,
   CmdArgs.push_back("-m");
   CmdArgs.push_back("elf32v6clang");
 
-  // Default linker script (skipped when the user supplied -T <script>).
-  if (!Args.hasArg(options::OPT_T)) {
-    std::string Script = findV6ClangDriverFile(TC, "v6clang.ld");
-    if (!Script.empty())
-      CmdArgs.push_back(Args.MakeArgString(Twine("-T") + Script));
-  }
-
   // Library search paths from -L and the toolchain.
   Args.AddAllArgs(CmdArgs, options::OPT_L);
   TC.AddFilePathLibArgs(Args, CmdArgs);
@@ -169,6 +219,14 @@ void v6clang::Linker::ConstructJob(Compilation &C, const JobAction &JA,
   Args.AddAllArgValues(CmdArgs, options::OPT_Wl_COMMA);
   Args.AddAllArgValues(CmdArgs, options::OPT_Xlinker);
 
+  // Read --defsym overrides before evaluating the script's stack bound.
+  std::string Script;
+  if (!Args.hasArg(options::OPT_T)) {
+    Script = findV6ClangDriverFile(TC, "v6clang.ld");
+    if (!Script.empty())
+      CmdArgs.push_back(Args.MakeArgString(Twine("-T") + Script));
+  }
+
   // Linker output: flat debug builds retain a deterministic sibling ELF as
   // their DWARF and symbol companion; non-debug ROM builds keep the existing
   // temporary ELF behavior.
@@ -190,9 +248,30 @@ void v6clang::Linker::ConstructJob(Compilation &C, const JobAction &JA,
   CmdArgs.push_back(LinkOutput);
 
   std::string Linker = TC.GetProgramPath("ld.lld");
-  C.addCommand(std::make_unique<Command>(
+  auto Link = std::make_unique<Command>(
       JA, *this, ResponseFileSupport::AtFileCurCP(),
-      Args.MakeArgString(Linker), CmdArgs, Inputs, Output));
+      Args.MakeArgString(Linker), CmdArgs, Inputs, Output);
+  SmallVector<const Command *, 4> Compiles;
+  if (!Script.empty()) {
+    for (const Command &Job : C.getJobs()) {
+      auto &Outputs = Job.getOutputFilenames();
+      if (Outputs.size() == 1 &&
+          llvm::is_contained(C.getTempFiles(), StringRef(Outputs.front())) &&
+          llvm::is_contained(CmdArgs, StringRef(Outputs.front())) &&
+          llvm::is_contained(Job.getArguments(), StringRef("-emit-obj")) &&
+          llvm::is_contained(Job.getArguments(), StringRef("-v6clang-auto-page-placement")) &&
+          !llvm::is_contained(Job.getArguments(), StringRef("-")))
+        Compiles.push_back(&Job);
+    }
+  }
+  if (!Compiles.empty()) {
+    auto Temp = [&](StringRef Ext) {
+      return C.addTempFile(Args.MakeArgString(D.GetTemporaryPath("v6link", Ext)));
+    };
+    Link = std::make_unique<PageLinkCommand>(*Link, Compiles, Temp("log"),
+                                             Temp("out"));
+  }
+  C.addCommand(std::move(Link));
 
   // ----- llvm-objcopy step (only when producing a flat ROM) -----
   if (ProduceFlat) {
@@ -218,6 +297,15 @@ void V6ClangToolChain::addClangTargetOptions(
     Action::OffloadKind) const {
   // Force freestanding mode — no hosted C library.
   CC1Args.push_back("-ffreestanding");
+
+  const Arg *Opt = DriverArgs.getLastArg(options::OPT_O_Group);
+  bool Speed = Opt && Opt->getOption().matches(options::OPT_O) &&
+               StringRef(Opt->getValue()) == "2";
+  if (DriverArgs.hasFlag(options::OPT_mv6clang_auto_page_placement,
+                         options::OPT_mno_v6clang_auto_page_placement, Speed)) {
+    CC1Args.push_back("-mllvm");
+    CC1Args.push_back("-v6clang-auto-page-placement");
+  }
 
   // Per-function ELF sections so ld.lld --gc-sections can prune
   // unreachable helpers transitively. User-passed -fno-function-sections

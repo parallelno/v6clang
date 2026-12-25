@@ -3178,6 +3178,10 @@ def fno_builtin : Flag<["-"], "fno-builtin">, Group<f_Group>,
 def fno_builtin_ : Joined<["-"], "fno-builtin-">, Group<f_Group>,
   Visibility<[ClangOption, CC1Option, CLOption, DXCOption]>,
   HelpText<"Disable implicit builtin knowledge of a specific function">;
+def mv6clang_auto_page_placement : Flag<["-"], "mv6clang-auto-page-placement">, Group<m_Group>,
+  HelpText<"Align profitable internal V6CLANG byte arrays to pages (default at -O2)">;
+def mno_v6clang_auto_page_placement : Flag<["-"], "mno-v6clang-auto-page-placement">, Group<m_Group>,
+  HelpText<"Disable automatic V6CLANG page alignment">;
 def fno_v6clang_auto_include : Flag<["-"], "fno-v6clang-auto-include">, Group<f_Group>,
   HelpText<"Suppress auto-inclusion of v6clang_arith.h on V6CLANG targets (user must supply the runtime)">;
 def fno_common : Flag<["-"], "fno-common">, Group<f_Group>,

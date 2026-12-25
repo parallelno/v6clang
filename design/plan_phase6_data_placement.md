@@ -74,7 +74,7 @@ extensions, pointer walks, or constant field offsets. The sole candidate
 in `fannkuch` is `perm`. P3 is analysis only: all five permutation layouts
 and four column layouts retained P2 timings and checksums.
 
-## P4 - Automatic placement by default at -O2
+## P4 - Automatic placement by default at -O2 [implemented]
 
 Enable speed-oriented placement at `-O2` with explicit overrides
 `-mv6clang-auto-page-placement` and `-mno-v6clang-auto-page-placement`.
@@ -88,3 +88,18 @@ violating compiler assumptions or explicit user alignment.
 Validate checksums, net kernel clocks and whole-program costs against
 disabled and manually aligned layouts. Test near-capacity images and run
 the full benchmark matrix, lit and emulator regressions.
+
+The Clang driver enables the policy at `-O2`. Charge 56 clocks per
+possible padding byte against 24 clocks per weighted index. Contiguous
+whole-page candidates in shared BSS pay for one leading gap together.
+This is a static cost estimate, not a guarantee about final register
+allocation. Objects with external linkage or custom sections are not
+promoted. In particular, the column buffers still require opt-in alignment.
+
+The unchanged `fannkuch` now takes 17,128,640 clocks and 285 ROM bytes
+instead of 24,196,364 and 315. The linked end rises from `0x251` to
+`0x316`. The opt-out and two capacity-limited source builds (stack top
+`0x300` or stack reservation `0xFD00`) all reproduced the compact layout
+and checksum `0x10`. No other published benchmark changed. P1 column
+results were retained. See the [architecture](../docs/V6ClangArchitecture.md)
+for the limits of link-time recovery and stack reservation.
