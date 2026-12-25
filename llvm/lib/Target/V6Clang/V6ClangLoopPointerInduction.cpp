@@ -28,6 +28,7 @@
 #include "V6Clang.h"
 #include "llvm/Analysis/LoopInfo.h"
 #include "llvm/Analysis/ScalarEvolution.h"
+#include "llvm/Analysis/ValueTracking.h"
 #include "llvm/IR/DataLayout.h"
 #include "llvm/IR/Dominators.h"
 #include "llvm/IR/Function.h"
@@ -36,6 +37,7 @@
 #include "llvm/IR/PatternMatch.h"
 #include "llvm/Pass.h"
 #include "llvm/Support/CommandLine.h"
+#include "llvm/Support/KnownBits.h"
 
 using namespace llvm;
 
@@ -221,6 +223,69 @@ static void countGroups(BranchInst *Br, BasicBlock *Pre, Value *Groups) {
   Exit->replacePhiUsesWith(Body, Carry);
 }
 
+// Keep the full cursor step, including carry at the one-past address.
+static void selectPageWindow(IRBuilder<> &B, PHINode *Cursor, Value *Base,
+                             unsigned Stride, unsigned Span, Value *&Next,
+                             Value *&Limit) {
+  const DataLayout &DL = Cursor->getModule()->getDataLayout();
+  if (Base->getType()->getPointerAddressSpace() != 0 ||
+      DL.isNonIntegralPointerType(Base->getType()) ||
+      DL.getPointerTypeSizeInBits(Base->getType()) != 16 ||
+      DL.getIndexTypeSizeInBits(Base->getType()) != 16 || !Stride ||
+      Span < 2 || Span > 256 || Stride >= Span || Span % Stride)
+    return;
+
+  KnownBits Low = computeKnownBits(Base, DL).trunc(8);
+  bool Fixed = Low.isConstant();
+  // A runtime-selected, naturally aligned tile ends when its within-tile
+  // bits first return to zero. The page itself need not be constant.
+  if (Fixed) {
+    if (Low.getConstant().getZExtValue() + Span > 256)
+      return;
+  } else if (!isPowerOf2_32(Span) ||
+             Low.countMinTrailingZeros() < Log2_32(Span)) {
+    return;
+  }
+
+  auto Fits = [&](User *U, Value *Ptr, unsigned Offset) {
+    auto *I = dyn_cast<Instruction>(U);
+    if (!I || !isa<LoadInst, StoreInst>(I) ||
+        getLoadStorePointerOperand(I) != Ptr)
+      return false;
+    TypeSize Width = DL.getTypeStoreSize(getLoadStoreType(I));
+    return !Width.isScalable() && Width.getFixedValue() <= Stride - Offset;
+  };
+  SmallVector<std::pair<GetElementPtrInst *, unsigned>, 4> Fields;
+  for (User *U : Cursor->users()) {
+    if (U == Next || Fits(U, Cursor, 0))
+      continue;
+    auto *Field = dyn_cast<GetElementPtrInst>(U);
+    APInt Offset(16, 0);
+    if (!Field || Field->getPointerOperand() != Cursor ||
+        !Field->accumulateConstantOffset(DL, Offset) || Offset.uge(Stride) ||
+        !llvm::all_of(Field->users(), [&](User *Use) {
+          return Fits(Use, Field, Offset.getZExtValue());
+        }))
+      return;
+    // One or two INX instructions are cheaper than rebuilding the address.
+    if (Fixed && Low.getConstant().isZero() && Offset.uge(3))
+      Fields.emplace_back(Field, Offset.getZExtValue());
+  }
+
+  for (auto [Field, Bias] : Fields) {
+    IRBuilder<> F(Field);
+    auto *Byte = F.CreateAdd(F.CreatePtrToInt(Cursor, B.getInt8Ty()),
+                             B.getInt8(Bias));
+    Field->replaceAllUsesWith(F.CreateGEP(B.getInt8Ty(), Base,
+                                          F.CreateZExt(Byte, B.getInt16Ty())));
+    Field->eraseFromParent();
+  }
+  Next = B.CreatePtrToInt(Next, B.getInt8Ty(), "cursor.low");
+  if (!Fixed)
+    Next = B.CreateAnd(Next, B.getInt8(Span - 1), "within.tile");
+  Limit = B.getInt8(Fixed ? Low.getConstant().getZExtValue() + Span : 0);
+}
+
 bool V6ClangLoopPointerInduction::rewriteExitCondition(
     Loop *L, PHINode *CounterIV, Value *Step,
     PHINode *PtrPhi, Value *PtrBase) {
@@ -311,8 +376,11 @@ bool V6ClangLoopPointerInduction::rewriteExitCondition(
   bool ShortOuter = !L->getSubLoops().empty() && UnitStride && Start &&
                     Start->isZero() && ExitOnEqual && EndOffset > 0 &&
                     EndOffset <= 256;
+  bool ShortRow = L->getParentLoop() && L->getNumBlocks() == 1 && UnitStride &&
+                  Start && Start->isZero() && ExitOnEqual && EndOffset > 1 &&
+                  EndOffset < 256 && isa<PHINode>(PtrBase);
   if (!Limit && ((WholePages && Pages == 1 && L->getNumBlocks() == 1) ||
-                 ShortOuter) && CounterIV->hasOneUse() &&
+                 ShortOuter || ShortRow) && CounterIV->hasOneUse() &&
       CounterInc->hasNUses(2) && !Latch->getParent()->hasOptNone() &&
       llvm::all_of(L->getHeader()->phis(), [&](PHINode &P) {
         return &P == CounterIV || &P == PtrPhi || P.getType()->isIntegerTy(8);
@@ -324,6 +392,11 @@ bool V6ClangLoopPointerInduction::rewriteExitCondition(
     Count->addIncoming(Next, Latch);
     Limit = CmpBuilder.getInt8(0);
   }
+  if (!Limit && Start && Start->isZero() && ExitOnEqual &&
+      L->getNumBlocks() == 1 && !Latch->getParent()->hasOptNone())
+    if (auto *Stride = dyn_cast<ConstantInt>(Step))
+      selectPageWindow(CmpBuilder, PtrPhi, PtrBase, Stride->getZExtValue(),
+                       ExitLimit->getZExtValue(), Next, Limit);
   if (!Limit)
     Limit = PreBuilder.CreateGEP(PreBuilder.getInt8Ty(), PtrBase,
                                  PreBuilder.getInt16(EndOffset), "ptr.end");

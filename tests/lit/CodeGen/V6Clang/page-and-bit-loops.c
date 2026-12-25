@@ -123,4 +123,60 @@ unsigned sum_pages(void) {
   return total;
 }
 
+struct Record {
+  unsigned char height, skip;
+  unsigned dst, src;
+};
+
+// CHECK-LABEL: record_fields:
+// CHECK: ADI 4
+// CHECK: MVI {{[BDH]}}, 0x70
+// CHECK: CPI 0xa8
+// CHECK-NEXT: JNZ
+void record_fields(unsigned value) {
+  volatile struct Record *records = (volatile struct Record *)0x7000;
+  for (unsigned i = 0; i < 28; ++i) {
+    records[i].height = value;
+    records[i].src = value;
+  }
+}
+
+// CHECK-LABEL: record_window:
+// CHECK: LXI {{[BDH]}}, 0x7058
+// CHECK: DAD
+// CHECK: JNZ
+// CHECK-NOT: JNZ
+// CHECK: RET
+void record_window(unsigned char value) {
+  volatile struct Record *records = (volatile struct Record *)0x7058;
+  for (unsigned i = 0; i < 28; ++i)
+    records[i].height = value;
+}
+
+// CHECK-LABEL: crossing_window:
+// CHECK: LXI {{[BDH]}}, 0x7059
+// CHECK: JNZ
+// CHECK: JNZ
+// CHECK: RET
+void crossing_window(unsigned char value) {
+  volatile struct Record *records = (volatile struct Record *)0x7059;
+  for (unsigned i = 0; i < 28; ++i)
+    records[i].height = value;
+}
+
+// CHECK-LABEL: tile_sum:
+// CHECK-NOT: SHLD
+// CHECK: INX
+// CHECK: ANI 0x1f
+// CHECK-NEXT: JNZ
+// CHECK-NOT: JNZ
+// CHECK: RET
+unsigned tile_sum(unsigned char tile) {
+  volatile unsigned char *p = (volatile unsigned char *)0x6000 + (tile & 127) * 32;
+  unsigned sum = 0;
+  for (unsigned i = 0; i < 32; ++i)
+    sum += p[i];
+  return sum;
+}
+
 int main(void) { return refill(); }

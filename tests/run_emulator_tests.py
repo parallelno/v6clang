@@ -7,6 +7,49 @@ from benchmarks.run_benchmarks import V6CLANG_CLANG, run_checked, run_kernel_rom
 
 
 CASES = {
+    "page_windows": (0, """
+        typedef unsigned char byte;
+        struct Record { byte a, b; unsigned x, y; };
+        __attribute__((noinline)) volatile byte *fill(byte n, byte enabled) {
+            volatile byte *p = (volatile byte *)0x6000 + (n & 127) * 32;
+            if (enabled)
+                for (unsigned i = 0; i < 32; ++i)
+                    *p++ = n + i;
+            return p;
+        }
+        __attribute__((noinline)) unsigned tile_sum(byte n) {
+            volatile byte *p = (volatile byte *)0x6000 + (n & 127) * 32;
+            unsigned sum = 0;
+            for (unsigned i = 0; i < 32; ++i) sum += p[i];
+            return sum;
+        }
+        __attribute__((noinline)) void write_records(unsigned value) {
+            volatile struct Record *records = (volatile struct Record *)0x7000;
+            for (unsigned i = 0; i < 28; ++i) {
+                records[i].a = value;
+                records[i].y = value;
+            }
+        }
+        int main(void) {
+            volatile byte *tiles = (volatile byte *)0x6000;
+            volatile struct Record *p = (volatile struct Record *)0x70a8;
+            write_records(0x815a);
+            for (unsigned i = 28; i; --i) {
+                --p;
+                if (p->a != 0x5a || p->y != 0x815a) return 1;
+            }
+            if (fill(7, 0) != tiles + 224) return 2;
+            for (unsigned i = 0; i < 128; ++i)
+                if (fill(i, 1) != tiles + (i+1)*32) return 3;
+            for (unsigned i = 4096; i; --i) {
+                unsigned k = i - 1;
+                if (tiles[k] != (k >> 5) + (k & 31)) return 4;
+            }
+            for (unsigned i = 0; i < 128; ++i)
+                if (tile_sum(i) != i*32 + 496) return 5;
+            return p->a != 0x5a;
+        }
+    """),
     "page_subobjects": (0, """
         typedef unsigned char byte;
         volatile byte halves[2][128] __attribute__((aligned(256)));

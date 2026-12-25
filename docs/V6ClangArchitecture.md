@@ -85,6 +85,20 @@ that overlaps index bits needs an addition, not an OR. The highest possible
 start offset plus the transfer width must not exceed 256. Word stores
 restore the exchanged register pairs when the caller still needs them.
 
+For a zero-based, constant-stride forward loop, pointer induction can
+compare just the low byte of the next cursor if the entire walk fits in
+one page. The span must be an exact multiple of the stride and each
+access must fit its record. A window ending exactly at the page boundary
+compares against zero. The cursor still advances at full width. With
+a page-aligned base, field offsets of three or more bytes can use a
+byte addition; smaller offsets retain cheap pointer increments.
+
+For a naturally aligned power-of-two tile, the loop can instead test
+whether the within-tile bits of the next pointer are zero. For example,
+32-byte tiles use `ANI 0x1f` without discarding the selected page number.
+Short nested byte streams with a row pointer and no competing word
+recurrence can use a byte countdown instead of holding an end pointer.
+
 Alignment is opt-in and can add up to 255 bytes of padding per object.
 A linker window only guarantees containment, not a zero low byte. Neither
 window placement nor an observed address in a link map is a substitute

@@ -1,6 +1,6 @@
 # Phase 5: Page-relative addressing on the 8080
 
-Status: P1 and P2 implemented; P3 pending. Baseline `f760b19`.
+Status: P1-P3 implemented. Baseline `f760b19`.
 P1-P3 are implementation priorities,
 not compiler options. Keep the existing ABI, object placement and C semantics.
 
@@ -96,7 +96,7 @@ Reject page-crossing, negative or unrepresentable addends and unsupported
 target flags. Do not truncate an arbitrary relocation or infer alignment
 from a particular link map. Test `-O2` and `-Os` before continuing.
 
-### Step 3.4 - P3: page windows and multi-page layouts [ ]
+### Step 3.4 - P3: page windows and multi-page layouts [x]
 
 Inspect [loop induction](../llvm/lib/Target/V6Clang/V6ClangLoopPointerInduction.cpp#L494)
 and [accumulator planning](../llvm/lib/Target/V6Clang/V6ClangAccumulatorPlanning.cpp#L651)
@@ -114,7 +114,7 @@ base additions, pointer comparisons or reloads, not cheap `INX` in isolation.
   aliasing and carry across boundaries. Retain a full-width step at exits
   when required. Reject if the proof or cost model is insufficient.
 
-### Step 3.5 - Build, mirror and run targeted lit tests [P1/P2 complete]
+### Step 3.5 - Build, mirror and run targeted lit tests [complete]
 
 Follow the [build guide](../docs/V6ClangBuildGuide.md) and repository
 [mirror script](../scripts/sync_llvm_mirror.ps1) for each milestone.
@@ -123,7 +123,7 @@ Run the byte-addressing and [page-loop](../tests/lit/CodeGen/V6Clang/page-and-bi
 tests with `-verify-machineinstrs` at both optimization levels. Inspect
 relocations with `llvm-objdump` and compare final instructions, not just IR.
 
-### Step 3.6 - Integration, regression and documentation [P1/P2 complete]
+### Step 3.6 - Integration, regression and documentation [complete]
 
 * Add a focused [feature test](../tests/features/) with typed and independent
   reference accesses in separate translation units. Check all 256 byte
@@ -201,6 +201,27 @@ subobject test writes all 256 byte indices, checks both word bytes and
 neighbor sentinels, and verifies the returned value at five optimization
 levels. Assembly controls cover offset 255, a crossing word, a crossing
 byte range and an addend of 256.
+
+### P3 results
+
+Compared with P2 (`e62015e`), V6CLANG `-O2`:
+
+| Kernel | P2 bytes / clocks | P3 bytes / clocks | Fewer clocks |
+|---|---:|---:|---:|
+| `k_page_records` | 207 / 30,540 | 183 / 27,236 | 10.82% |
+| `k_page_tiles` | 163 / 1,039,492 | 140 / 971,908 | 6.50% |
+| `k_page_word_lookup` | 98 / 75,452 | 92 / 75,428 | 0.03% |
+
+Other rows were unchanged. Narrowing record comparisons alone took 30,716
+clocks. Rebuilding every field from a byte IV also increased register
+pressure. Keeping the pointer and folding only offsets of three or more
+bytes on page-aligned bases won on both size and time.
+
+The tile fill uses a byte countdown. The read loop keeps the selected
+tile's full address but tests `low(next) & 31` instead of reloading a
+word endpoint. The emulator checks all 128 tiles, reverse reads, skipped
+fills and returned one-past pointers. Assembly checks distinguish the
+28-record windows at offsets 88 and 89.
 
 ### Benchmark assessment
 
