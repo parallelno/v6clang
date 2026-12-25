@@ -25,12 +25,23 @@ and return `0x10` at all five levels. At `-O2` the aligned group takes
 18,257,320 clocks (290 ROM bytes), versus 24,619,724 (317 bytes) for
 the naturally aligned group. These are not the separate-array layouts.
 
-## P1 - Reduce register pressure
+## P1 - Reduce register pressure [implemented]
 
 Trace allocation and preservation around `ADD M` in `k_columns`.
 Measure neither, screen only, flags only and both aligned against
 174,224 / 161,936 / 209,040 / 159,888 net clocks respectively. Remove
 avoidable pair saves without losing live halves or condition flags.
+
+Reserve HL before allocation for a single page-stepped read/add/write
+cursor. The other cursor can use LDAX. With `-O2`, all four layouts
+return `0x1E00`; `-Os` also emits direct `ADD M; MOV M,A`.
+
+| Placement | Before bytes / clocks | P1 bytes / clocks |
+|---|---:|---:|
+| Neither | 102 / 174,224 | 102 / 174,224 |
+| Screen | 93 / 161,936 | 93 / 161,936 |
+| Flags | 99 / 209,040 | 91 / 157,840 |
+| Both | 89 / 159,888 | 87 / 151,696 |
 
 ## P2 - Reduce padding
 

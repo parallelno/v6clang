@@ -179,4 +179,32 @@ unsigned tile_sum(unsigned char tile) {
   return sum;
 }
 
+unsigned char source[5 * 256] __attribute__((aligned(256)));
+unsigned char destination[5 * 256];
+
+// CHECK-LABEL: add_columns:
+// CHECK: LDAX {{[BD]}}
+// CHECK-NEXT: STA 0xf802
+// CHECK-NEXT: ADD M
+// CHECK-NEXT: MOV M, A
+// CHECK-NEXT: INR H
+// SIGN-LABEL: add_columns:
+// SIGN: STA 0xf802
+// SIGN-NEXT: ADD M
+// SIGN-NEXT: MOV M, A
+void add_columns(void) {
+  unsigned char x = 0;
+  do {
+    x = x * 5 + 1;
+    const unsigned char *s = source + x;
+    unsigned char *d = destination + x;
+    for (unsigned char n = 4; n; --n) {
+      *(volatile unsigned char *)0xf802 = *s;
+      *d += *s;
+      s += 256;
+      d += 256;
+    }
+  } while (x);
+}
+
 int main(void) { return refill(); }

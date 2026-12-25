@@ -706,6 +706,45 @@ static bool reuseDoubleZero(MachineBasicBlock &MBB, MachineRegisterInfo &MRI) {
   return true;
 }
 
+// A byte counter can claim half of HL before the allocator considers the
+// pointer hint. Reserve HL for a single ADD M / MOV M,A page stream.
+static bool planPageUpdate(MachineBasicBlock &MBB, MachineRegisterInfo &MRI) {
+  if (!MRI.isSSA() || !MBB.isSuccessor(&MBB))
+    return false;
+  Register Cursor;
+  for (MachineInstr &MI : MBB) {
+    if (MI.getOpcode() == V6Clang::V6CLANG_CMP_M_P)
+      return false;
+    if (MI.getOpcode() != V6Clang::V6CLANG_ADD_M_P)
+      continue;
+    if (Cursor)
+      return false;
+    Cursor = MI.getOperand(2).getReg();
+    if (!Cursor.isVirtual() || MI.getOperand(2).getSubReg())
+      return false;
+    auto Store = std::next(MI.getIterator());
+    if (Store == MBB.instr_end() || Store->getOpcode() != V6Clang::V6CLANG_STORE8_P ||
+        Store->getOperand(0).getReg() != MI.getOperand(0).getReg() ||
+        Store->getOperand(1).getReg() != Cursor)
+      return false;
+  }
+  if (!Cursor || MRI.getRegClass(Cursor) != &V6Clang::GR16RegClass)
+    return false;
+  auto *Phi = MRI.getVRegDef(Cursor);
+  if (!Phi || !Phi->isPHI() || Phi->getParent() != &MBB)
+    return false;
+  for (unsigned I = 1; I < Phi->getNumOperands(); I += 2) {
+    Register Next = Phi->getOperand(I).getReg();
+    if (Phi->getOperand(I + 1).getMBB() != &MBB || !Next.isVirtual())
+      continue;
+    auto *Step = MRI.getVRegDef(Next);
+    return Step && Step->getOpcode() == V6Clang::V6CLANG_INC_PAGE &&
+           Step->getOperand(1).getReg() == Cursor &&
+           MRI.constrainRegClass(Cursor, &V6Clang::GR16PtrRegClass);
+  }
+  return false;
+}
+
 bool V6ClangAccumulatorPlanning::runOnMachineFunction(MachineFunction &MF) {
   if (DisableAccPlanning)
     return false;
@@ -717,6 +756,7 @@ bool V6ClangAccumulatorPlanning::runOnMachineFunction(MachineFunction &MF) {
     Changed |= advanceWordUpdates(MBB, TII);
     Changed |= reuseDoubleZero(MBB, MF.getRegInfo());
     Changed |= planPageReduction(MBB, MF.getRegInfo(), TII);
+    Changed |= planPageUpdate(MBB, MF.getRegInfo());
     Changed |= planWordTraversal(MBB, MF.getRegInfo());
     // A sentinel byte dies in the zero test. Keeping it in A avoids
     // saving a live-through accumulator on each trip around the scan.
