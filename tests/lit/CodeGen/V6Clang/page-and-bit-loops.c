@@ -11,14 +11,19 @@ unsigned char stream[256];
 // CHECK-NEXT: ADD{{[ \t]+}}A
 // CHECK-NEXT: STA [[STATE]]+1
 // CHECK-NEXT: JNZ
-// CHECK: SHLD [[SUM:[^+ ]+]]+1
+// CHECK: [[POS:\.LLo61_[0-9]+]]:
+// CHECK-NEXT: MVI E, 0
+// CHECK-NEXT: MOV A, E
+// CHECK-NEXT: SHLD [[SUM:[^+ ]+]]+1
 // CHECK-NEXT: LXI H, stream
 // CHECK-NEXT: MVI D, 0
 // CHECK-NEXT: DAD D
 // CHECK-NEXT: XCHG
 // CHECK-NEXT: [[SUM]]:
 // CHECK-NEXT: LXI H, 0
-// CHECK: LDAX D
+// CHECK-NEXT: INR A
+// CHECK-NEXT: STA [[POS]]+1
+// CHECK-NEXT: LDAX D
 // CHECK-NEXT: ADD{{[ \t]+}}A
 // CHECK-NEXT: INR{{[ \t]+}}A
 // CHECK-NEXT: STA [[STATE]]+1

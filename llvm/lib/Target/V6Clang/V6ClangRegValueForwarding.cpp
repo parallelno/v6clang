@@ -193,6 +193,48 @@ void V6ClangRegValueForwarding::clobberMask(StateMap &S,
     S.erase(R);
 }
 
+static bool forwardPatchedByte(MachineInstr &Load, const MCSymbol *Slot,
+                               const TargetInstrInfo &TII,
+                               const TargetRegisterInfo &TRI) {
+  auto &Block = *Load.getParent();
+  if (Load.getFlags() || Load.getOperand(0).getReg() != V6Clang::A)
+    return false;
+  auto Pos = Load.getIterator();
+  while (Pos != Block.instr_begin()) {
+    auto &MI = *--Pos;
+    if (MI.isBundled() || MI.getFlags() || MI.getPostInstrSymbol() ||
+        !MI.memoperands_empty() || MI.readsRegister(V6Clang::A, &TRI) ||
+        MI.modifiesRegister(V6Clang::A, &TRI))
+      return false;
+    switch (MI.getOpcode()) {
+    case V6Clang::MVIr:
+      if (MI.getPreInstrSymbol() == Slot) {
+        if (MI.getNumOperands() != 2 || !MI.getOperand(1).isImm() ||
+            MI.getOperand(1).getTargetFlags() != V6ClangII::MO_PATCH_IMM)
+          return false;
+        BuildMI(Block, std::next(Pos), Load.getDebugLoc(),
+                TII.get(V6Clang::MOVrr), V6Clang::A)
+            .addReg(MI.getOperand(0).getReg());
+        return true;
+      }
+      break;
+    case V6Clang::SHLD:
+      if (!MI.getOperand(1).isMCSymbol() ||
+          MI.getOperand(1).getTargetFlags() != V6ClangII::MO_PATCH_IMM ||
+          MI.getOperand(1).getMCSymbol() == Slot)
+        return false;
+      break;
+    case V6Clang::LXI:
+    case V6Clang::DAD:
+    case V6Clang::XCHG:
+      break;
+    default:
+      return false;
+    }
+  }
+  return false;
+}
+
 // Patch storage is private to this function. Keep facts local, invalidate
 // on indirect stores and never remove the labelled immediate itself.
 static bool forwardPatchSlots(MachineBasicBlock &MBB,
@@ -225,6 +267,9 @@ static bool forwardPatchSlots(MachineBasicBlock &MBB,
           BuildMI(MBB, MI, MI.getDebugLoc(), TII.get(V6Clang::MOVrr), V6Clang::H)
               .addReg(V6Clang::D);
         }
+        MI.eraseFromParent();
+        Changed = true;
+      } else if (Op == V6Clang::LDA && forwardPatchedByte(MI, Slot, TII, TRI)) {
         MI.eraseFromParent();
         Changed = true;
       } else if (MI.mayStore()) {

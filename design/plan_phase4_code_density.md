@@ -235,6 +235,21 @@ and 68 clocks per refill. Across 64 refills, `k_bitreader` fell from 100 B /
 matched the reference at both `-O2` and `-Os`. The 20-kernel cycle ratio fell
 from 0.832x to 0.830x; all other workloads were unchanged.
 
+## 4F: Forward a patched byte through address setup
+
+The refill position is the runtime immediate of `MVI E,0`. Capture it with
+`MOV A,E` before `XCHG` overwrites E. The later `INR A` and `STA` then
+update the same patch without reloading its byte with `LDA`.
+
+Require a matching patch symbol in the same block and no intervening read
+or write of A. Permit only register address setup and `SHLD` to a distinct
+private patch. Keep the original labelled immediate and both patch stores.
+
+Replacing a three-byte, 16-clock load with a one-byte, eight-clock move
+saves 512 clocks over 64 refills. `k_bitreader` measured 91 B / 68,252 clocks
+with checksum `0x159E`, down from 93 B / 68,764 clocks. All other benchmark
+rows were unchanged. Six streams matched the reference at `-O2` and `-Os`.
+
 Keep `k_memset` as a speed control: its larger image buys a substantial cycle
 advantage. Do not trade that away simply to match another compiler's size.
 No new comparison kernels, workload changes or stack-pointer streaming.
