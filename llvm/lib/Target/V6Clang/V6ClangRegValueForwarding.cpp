@@ -235,6 +235,52 @@ static bool forwardPatchedByte(MachineInstr &Load, const MCSymbol *Slot,
   return false;
 }
 
+static bool hoistSharedPatchReload(MachineBasicBlock &Block) {
+  if (Block.succ_size() != 2)
+    return false;
+  auto Jump = Block.getFirstTerminator();
+  if (Jump == Block.end() || std::next(Jump) != Block.end() ||
+      !Jump->isConditionalBranch() || Jump->isBundled() || Jump->getFlags() ||
+      Jump->getPreInstrSymbol() || Jump->getPostInstrSymbol() ||
+      Jump->getNumOperands() != 2 || !Jump->getOperand(0).isMBB() ||
+      !Jump->getOperand(1).isReg() || Jump->getOperand(1).getReg() != V6Clang::FLAGS)
+    return false;
+
+  MachineInstr *Site = nullptr, *Reload = nullptr;
+  for (auto *Arm : Block.successors()) {
+    if (Arm == &Block || Arm->pred_size() != 1 || Arm->hasAddressTaken() ||
+        Arm->isEHPad() || Arm->empty())
+      return false;
+    auto &Load = Arm->front();
+    if (Load.isBundled() || Load.getFlags() || Load.getPostInstrSymbol() ||
+        !Load.memoperands_empty() || Load.getNumOperands() != 2 ||
+        Load.getOperand(1).getTargetFlags() != V6ClangII::MO_PATCH_IMM)
+      return false;
+    if (Load.getOpcode() == V6Clang::LXI && Load.getPreInstrSymbol() &&
+        Load.getOperand(1).isImm())
+      Site = &Load;
+    else if (Load.getOpcode() == V6Clang::LHLD && !Load.getPreInstrSymbol() &&
+             Load.getOperand(1).isMCSymbol())
+      Reload = &Load;
+    else
+      return false;
+    if (Load.getOperand(0).getReg() != V6Clang::HL)
+      return false;
+  }
+  if (!Site || !Reload || Site->getPreInstrSymbol() != Reload->getOperand(1).getMCSymbol())
+    return false;
+
+  Block.splice(Jump, Site->getParent(), Site->getIterator());
+  Reload->eraseFromParent();
+  for (auto *Arm : Block.successors()) {
+    Arm->addLiveIn(V6Clang::HL);
+    Arm->sortUniqueLiveIns();
+    recomputeLivenessFlags(*Arm);
+  }
+  recomputeLivenessFlags(Block);
+  return true;
+}
+
 static bool combinePatchedByteLoads(MachineBasicBlock &Block,
                                     const TargetRegisterInfo &TRI) {
   using namespace V6Clang;
@@ -600,8 +646,10 @@ bool V6ClangRegValueForwarding::runOnMachineFunction(MachineFunction &MF) {
         if (L->getHeader() == &MBB)
           Changed |= hoistLoopConstants(*L, *TRI);
     if (MF.getRegInfo().tracksLiveness())
-      for (MachineBasicBlock &Block : MF)
+      for (MachineBasicBlock &Block : MF) {
+        Changed |= hoistSharedPatchReload(Block);
         Changed |= combinePatchedByteLoads(Block, *TRI);
+      }
   }
   return Changed;
 }

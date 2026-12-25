@@ -267,6 +267,24 @@ One `LXI` costs 3 bytes and 12 clocks versus 4 bytes and 16 clocks for two
 90 B / 67,996 clocks with checksum `0x159E`. The LZ4 executable fell from
 631 to 630 bytes and saved 540 clocks. The 20-kernel ratio reached 0.829x.
 
+## 4H: Share a reload and delay a cursor step
+
+When both single-entry successors load HL from the same patch, move the
+labelled `LXI H` before the conditional jump. It preserves flags, so the
+other arm no longer needs `LHLD`. In `k_bits`, this reduced 155 B / 102,332
+clocks to 152 B / 100,572 clocks. The 220 additions each save eight clocks.
+
+On refill, copy the advanced cursor into BC before stepping HL back to the
+byte being read. This removes the temporary patched store, inverse step and
+reload. Require an unshared patch and intervening copies that preserve HL.
+Keep the actual cursor store. Across 60 refills this saved another 2,400
+clocks, reaching 145 B / 98,172 clocks with checksum `0xCD14`.
+
+The separate 352-bit `refill` fixture matched six reference streams at
+`-O2`. At `-Os -fwrapv`, five disagreed even with both affected passes
+disabled. `XRA A; CMP H; JM` tests the sign of zero minus H, not H itself.
+An all-ones stream returned 7,984 instead of 61,776.
+
 Keep `k_memset` as a speed control: its larger image buys a substantial cycle
 advantage. Do not trade that away simply to match another compiler's size.
 No new comparison kernels, workload changes or stack-pointer streaming.

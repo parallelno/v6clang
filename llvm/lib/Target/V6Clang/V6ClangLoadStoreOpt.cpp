@@ -26,6 +26,7 @@
 #include "MCTargetDesc/V6ClangMCTargetDesc.h"
 #include "V6ClangInstrCost.h"
 #include "V6ClangInstrInfo.h"
+#include "llvm/ADT/DenseMap.h"
 #include "llvm/ADT/STLExtras.h"
 #include "llvm/CodeGen/LivePhysRegs.h"
 #include "llvm/CodeGen/MachineFunctionPass.h"
@@ -229,6 +230,52 @@ static bool carryOverwritten(MachineBasicBlock::iterator Pos,
     }
   }
   return false;
+}
+
+static bool foldPrivateCursorSave(MachineBasicBlock &Block,
+                                  const DenseMap<const MCSymbol *, unsigned> &Refs) {
+  using namespace V6Clang;
+  if (Refs.empty())
+    return false;
+  const auto &TRI = *Block.getParent()->getSubtarget().getRegisterInfo();
+  auto Plain = [](const MachineInstr &MI) {
+    return !MI.isBundled() && !MI.getFlags() && !MI.getPreInstrSymbol() &&
+           !MI.getPostInstrSymbol() && MI.memoperands_empty() && MI.getNumOperands() == 2;
+  };
+  auto StepHL = [&](const MachineInstr &MI, unsigned Op) {
+    return MI.getOpcode() == Op && Plain(MI) && MI.getOperand(0).getReg() == HL &&
+           MI.getOperand(1).getReg() == HL && !MI.getOperand(1).isUndef();
+  };
+  bool Changed = false;
+  for (auto Pos = Block.begin(); Pos != Block.end();) {
+    auto Step = Pos++;
+    if ((!StepHL(*Step, INX) && !StepHL(*Step, DCX)) || Pos == Block.end() ||
+        Pos->getOpcode() != SHLD || !Plain(*Pos) || Pos->getOperand(0).getReg() != HL ||
+        Pos->getOperand(0).isUndef() || !Pos->getOperand(1).isMCSymbol() ||
+        Pos->getOperand(1).getTargetFlags() != V6ClangII::MO_PATCH_IMM)
+      continue;
+    auto *Slot = Pos->getOperand(1).getMCSymbol();
+    auto Restore = std::next(Pos);
+    if (Refs.lookup(Slot) != 1 || Restore == Block.end() ||
+        !StepHL(*Restore, Step->getOpcode() == INX ? DCX : INX))
+      continue;
+    auto Load = std::next(Restore);
+    while (Load != Block.end() && Load->getOpcode() == MOVrr && Plain(*Load) &&
+           !Load->modifiesRegister(HL, &TRI))
+      ++Load;
+    if (Load == Block.end() || Load->getOpcode() != LXI || Load->isBundled() ||
+        Load->getFlags() || Load->getPreInstrSymbol() != Slot || Load->getPostInstrSymbol() ||
+        Load->getNumOperands() != 2 || Load->getOperand(0).getReg() != HL ||
+        !Load->getOperand(1).isImm() ||
+        Load->getOperand(1).getTargetFlags() != V6ClangII::MO_PATCH_IMM)
+      continue;
+    Block.splice(Load, &Block, Step);
+    Block.erase(Pos);
+    Block.erase(Restore);
+    Pos = Block.erase(Load);
+    Changed = true;
+  }
+  return Changed;
 }
 
 static bool foldDynamicCursor(MachineBasicBlock &MBB) {
@@ -495,10 +542,19 @@ bool V6ClangLoadStoreOpt::runOnMachineFunction(MachineFunction &MF) {
     return false;
 
   unsigned MaxDelta = getMaxDelta(MF);
+  DenseMap<const MCSymbol *, unsigned> Refs;
+  if (!MF.getFunction().getSubprogram() && !MF.hasInlineAsm())
+    for (const auto &Block : MF)
+      for (const auto &MI : Block)
+        for (const auto &Operand : MI.operands())
+          if (Operand.isMCSymbol())
+            ++Refs[Operand.getMCSymbol()];
+
   bool Changed = false;
   for (MachineBasicBlock &MBB : MF) {
     bool Local = foldDynamicCursor(MBB);
     Local |= foldHLChain(MBB, MaxDelta);
+    Local |= foldPrivateCursorSave(MBB, Refs);
     Local |= eliminateOverwrittenLoads(MBB);
     if (Local) {
       recomputeLivenessFlags(MBB);

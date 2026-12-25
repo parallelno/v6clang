@@ -73,12 +73,20 @@ static unsigned char next_bit(void) {
 }
 
 // CHECK-LABEL: refill:
+// CHECK: SHLD [[TOTAL:[^+ ]+]]+1
 // CHECK: SHLD cursor
+// CHECK-NEXT: MOV B, H
+// CHECK-NEXT: MOV C, L
 // CHECK-NEXT: DCX H
-// CHECK-NEXT: SHLD [[PATCH:[^+ ]+]]+1
-// CHECK-NEXT: INX H
-// CHECK: [[PATCH]]:
+// CHECK-NEXT: {{\.LBB[0-9_]+}}:
+// CHECK-NEXT: MOV A, M
+// CHECK: STA pending
+// CHECK-NEXT: [[TOTAL]]:
 // CHECK-NEXT: LXI H, 0
+// CHECK-NEXT: JC [[ADD:\.LBB[0-9_]+]]
+// CHECK-NOT: LHLD
+// CHECK: [[ADD]]:
+// CHECK-NEXT: DAD D
 unsigned refill(void) {
   cursor = stream;
   remaining = 0;
