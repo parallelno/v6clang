@@ -59,12 +59,20 @@ saved), ROM stays 285 bytes, and clocks fall from 17,142,216 to 17,128,640.
 The unmodified program remains 315 bytes / 24,196,364 clocks. All four
 column timings match P1.
 
-## P3 - Identify placement candidates
+## P3 - Identify placement candidates [implemented]
 
 Rank eligible internal objects by hot indexed accesses, distinguishing
 page-relative opportunities from cheap pointer walks. Report estimates
 before changing layout. Prefer `perm` over `perm1` and `count`; use
 the two point kernels and `k_sort` as negative controls.
+
+`-mllvm -v6clang-report-page-placement` prints a stable ranking of
+internal zero-initialized arrays using loop block frequency relative to
+function entry. Scores are static weights, not measured trip counts.
+Count direct byte addressing with a dedicated zero extension, not shared
+extensions, pointer walks, or constant field offsets. The sole candidate
+in `fannkuch` is `perm`. P3 is analysis only: all five permutation layouts
+and four column layouts retained P2 timings and checksums.
 
 ## P4 - Automatic placement by default at -O2
 
