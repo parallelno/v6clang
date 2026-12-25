@@ -69,6 +69,20 @@ block, so an unreferenced block is discarded with `--gc-sections`. The packed
 arena remains inside `[__bss_start, __bss_end)` and is zeroed by crt0 without
 occupying bytes in a flat ROM image.
 
+### Page-relative indexing
+
+For a fixed page base or a global declared `__attribute__((aligned(256)))`,
+the compiler can form a pointer directly from the page number and a byte
+offset. This includes `bytes[i & 31]` and `words[i & 127]` for 16-bit
+words or pointers. Doubling the low byte discards bit 7 automatically;
+smaller index masks must still be applied. An unrestricted 256-word table
+needs both address bytes and does not qualify for this shortcut.
+
+Alignment is opt-in and can add up to 255 bytes of padding per object.
+A linker window only guarantees containment, not a zero low byte. Neither
+window placement nor an observed address in a link map is a substitute
+for a compiler-visible alignment guarantee.
+
 ### Overriding the Initial Stack Pointer
 
 `crt0` sets `SP = __stack_top` before calling `__entry`. The default value

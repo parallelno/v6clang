@@ -46,6 +46,50 @@ static SDValue getZeroExtendedByte(SDValue V) {
   return SDValue();
 }
 
+static SDValue selectPageOffset(SelectionDAG &DAG, SDValue Index,
+                                const SDLoc &DL) {
+  if (SDValue Byte = getZeroExtendedByte(Index))
+    return Byte;
+
+  bool Double = Index.getOpcode() == V6ClangISD::SHL16_DAD;
+  if (Double) {
+    if (Index.getConstantOperandVal(1) != 1 || !Index.hasOneUse())
+      return {};
+    Index = Index.getOperand(0);
+  }
+
+  // Legalization can leave the mask either above or below the extension.
+  if (SDValue Byte = getZeroExtendedByte(Index))
+    Index = Byte;
+  if (Index.getResNo() != 0 || (Index.getOpcode() != ISD::AND &&
+                                Index.getOpcode() != V6ClangISD::ANDF_IMM))
+    return {};
+  auto *Mask = dyn_cast<ConstantSDNode>(Index.getOperand(1));
+  unsigned Limit = Double ? 127 : 255;
+  if (!Mask || Mask->getZExtValue() > Limit)
+    return {};
+
+  // Byte doubling discards bit 7. Keep smaller masks and any other
+  // users of the original masked value (including its flags) intact.
+  SDValue Lo = Index.getOperand(0);
+  if (Lo.getValueType() == MVT::i16) {
+    if (Mask->getZExtValue() != Limit && !Index.hasOneUse())
+      return {};
+    Lo = Lo.getOpcode() == ISD::BUILD_PAIR
+             ? Lo.getOperand(0)
+             : DAG.getTargetExtractSubreg(V6Clang::sub_lo, DL, MVT::i8, Lo);
+    if (Mask->getZExtValue() != Limit) {
+      SDValue Imm = DAG.getTargetConstant(Mask->getZExtValue(), DL, MVT::i8);
+      Lo = SDValue(DAG.getMachineNode(V6Clang::ANI, DL, MVT::i8, Lo, Imm), 0);
+    }
+  } else if (Mask->getZExtValue() != Limit || !Index.hasOneUse()) {
+    Lo = Index;
+  }
+  if (!Double)
+    return Lo;
+  return SDValue(DAG.getMachineNode(V6Clang::ADDr, DL, MVT::i8, Lo, Lo), 0);
+}
+
 void V6ClangDAGToDAGISel::Select(SDNode *N) {
   // If already selected, do nothing.
   if (N->isMachineOpcode()) {
@@ -345,17 +389,8 @@ void V6ClangDAGToDAGISel::Select(SDNode *N) {
     if (N->getValueType(0) != MVT::i16)
       break;
     SDValue Base = N->getOperand(0), Index = N->getOperand(1);
-    if (!getZeroExtendedByte(Index))
+    if (isa<ConstantSDNode>(Index) || Index.getOpcode() == V6ClangISD::Wrapper)
       std::swap(Base, Index);
-    SDValue Lo = getZeroExtendedByte(Index);
-    if (!Lo && Index.getOpcode() == ISD::AND &&
-        isa<ConstantSDNode>(Index.getOperand(1)) &&
-        Index.getConstantOperandVal(1) == 255 && isa<ConstantSDNode>(Base) &&
-        !(cast<ConstantSDNode>(Base)->getZExtValue() & 255))
-      Lo = CurDAG->getTargetExtractSubreg(V6Clang::sub_lo, DL, MVT::i8,
-                                         Index.getOperand(0));
-    if (!Lo)
-      break;
     SDValue Page;
     if (auto *C = dyn_cast<ConstantSDNode>(Base)) {
       if (C->getZExtValue() & 255)
@@ -364,6 +399,7 @@ void V6ClangDAGToDAGISel::Select(SDNode *N) {
     } else if (Base.getOpcode() == V6ClangISD::Wrapper) {
       auto *GA = dyn_cast<GlobalAddressSDNode>(Base.getOperand(0));
       if (!GA || GA->getOffset() != 0 || GA->getTargetFlags() ||
+          GA->getAddressSpace() ||
           GA->getGlobal()->getPointerAlignment(CurDAG->getDataLayout()) < Align(256))
         break;
       Page = CurDAG->getTargetGlobalAddress(GA->getGlobal(), DL, MVT::i8, 0,
@@ -371,6 +407,9 @@ void V6ClangDAGToDAGISel::Select(SDNode *N) {
     } else {
       break;
     }
+    SDValue Lo = selectPageOffset(*CurDAG, Index, DL);
+    if (!Lo)
+      break;
     ReplaceNode(N, CurDAG->getMachineNode(V6Clang::V6CLANG_PAGE_ADDR, DL,
                                           MVT::i16, Lo, Page));
     return;

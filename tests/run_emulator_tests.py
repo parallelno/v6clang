@@ -7,6 +7,24 @@ from benchmarks.run_benchmarks import V6CLANG_CLANG, run_checked, run_kernel_rom
 
 
 CASES = {
+    "page_offsets": (0, """
+        volatile unsigned words[256] __attribute__((aligned(256)));
+        volatile unsigned char bytes[256] __attribute__((aligned(256)));
+        __attribute__((noinline)) unsigned check(unsigned char i) {
+            return words[i & 127] != (0x3100u + (i & 127)) ||
+                   words[i] != (0x3100u + i) ||
+                   bytes[i & 31] != (unsigned char)(7 + (i & 31));
+        }
+        int main(void) {
+            for (unsigned i = 0; i < 256; ++i) {
+                words[i] = 0x3100u + i;
+                bytes[i] = (unsigned char)(7 + i);
+            }
+            for (unsigned i = 0; i < 256; ++i)
+                if (check(i)) return i + 1;
+            return 0;
+        }
+    """),
     "volatile_word": (123, """
         volatile unsigned v = 7;
         __attribute__((noinline)) unsigned f(unsigned unused, unsigned x) {

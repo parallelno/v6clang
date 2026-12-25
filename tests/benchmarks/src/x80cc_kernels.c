@@ -371,6 +371,70 @@ int k_page_lookup(void) {
     return (int)sum;
 }
 
+int k_page_word_lookup(void) {
+    unsigned *words = (unsigned *)0x7000;
+    unsigned char index = input;
+    unsigned sum = 0;
+    for (unsigned i = 0; i < 128; ++i)
+        words[i] = i * 257u + 37;
+    for (unsigned i = 0; i < 256; ++i) {
+        index = (unsigned char)(index * 5 + 1);
+        sum += words[index & 127] ^ i;
+    }
+    return (int)sum;
+}
+
+int k_page_word_store(void) {
+    unsigned *words = (unsigned *)0x7000;
+    unsigned char index = input;
+    unsigned sum = 0;
+    for (unsigned i = 0; i < 256; ++i) {
+        index = (unsigned char)(index * 5 + 1);
+        words[index & 127] = i * 251u + 13;
+    }
+    for (unsigned i = 0; i < 128; ++i)
+        sum += words[i] ^ i;
+    return (int)sum;
+}
+
+struct PageRecord {
+    unsigned char height, skip;
+    unsigned dest, src;
+};
+
+int k_page_records(void) {
+    struct PageRecord *records = (struct PageRecord *)0x7000;
+    unsigned char seed = input;
+    unsigned sum = 0;
+    for (unsigned i = 0; i < 28; ++i) {
+        records[i].height = 8 - ((i + seed) & 7);
+        records[i].skip = i & 7;
+        records[i].dest = i * 257u + seed;
+        records[i].src = i * 113u + 7;
+    }
+    for (unsigned i = 0; i < 28; ++i) {
+        struct PageRecord *p = records + i;
+        sum = sum * 3 + (p->dest ^ p->src) + p->height + p->skip;
+    }
+    return (int)sum;
+}
+
+int k_page_tiles(void) {
+    unsigned char *tiles = (unsigned char *)0x6000;
+    unsigned char tile = input;
+    unsigned sum = 0;
+    for (unsigned i = 0; i < 128; ++i)
+        for (unsigned j = 0; j < 32; ++j)
+            tiles[i * 32 + j] = (unsigned char)(i * 7 + j + 1);
+    for (unsigned i = 0; i < 128; ++i) {
+        const unsigned char *row = tiles + (tile & 127) * 32;
+        for (unsigned j = 0; j < 32; ++j)
+            sum += row[j] ^ i;
+        tile += 37;
+    }
+    return (int)sum;
+}
+
 int k_plane_write(void) {
     volatile unsigned char *p = (volatile unsigned char *)0x8000;
     unsigned char v = input;

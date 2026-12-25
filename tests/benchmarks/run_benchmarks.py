@@ -71,6 +71,8 @@ KERNEL_CHECKSUMS = {
     "k_page_lookup": 0x61E0, "k_plane_write": 0x5F80, "k_copy_dynamic": 0x7F87,
     "k_delta8": 0x009B, "k_carry_mask": 0x205B, "k_bitreader": 0x159E,
     "k_state_dispatch": 0x0766,
+    "k_page_word_lookup": 0xFB00, "k_page_word_store": 0xE780,
+    "k_page_records": 0x8EF8, "k_page_tiles": 0x6E00,
 }
 # Environment variable each optional comparator depends on, and how to set it.
 COMPILER_ENV = {

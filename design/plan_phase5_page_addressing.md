@@ -1,6 +1,7 @@
 # Phase 5: Page-relative addressing on the 8080
 
-Status: proposed. Baseline `f760b19`. P1-P3 are implementation priorities,
+Status: P1 implemented and verified; P2/P3 pending. Baseline `f760b19`.
+P1-P3 are implementation priorities,
 not compiler options. Keep the existing ABI, object placement and C semantics.
 
 ## 1. Problem
@@ -54,7 +55,7 @@ Use the [benchmark assessment](#benchmark-assessment) for prioritization.
 
 ## 3. Implementation steps
 
-### Step 3.1 - Read references and freeze baseline [ ]
+### Step 3.1 - Read references and freeze baseline [x]
 
 Read sections 6 and 8, inspect the existing byte tests, generated IR,
 legalized DAG and machine instructions before and after register allocation.
@@ -62,7 +63,7 @@ Record compiler revision, build options, checksums, linker maps, section
 sizes and cycle counts. Compare unchanged workloads separately from
 explicitly aligned experiments. Keep each milestone independently testable.
 
-### Step 3.2 - P1: test and select bounded byte displacements [ ]
+### Step 3.2 - P1: test and select bounded byte displacements [x]
 
 1. Add failing cases in the existing byte-addressing test for `page[i & 31]`,
    `page[wordIndex & 255]`, `words[i & 127]` and a 128-entry pointer LUT.
@@ -113,7 +114,7 @@ base additions, pointer comparisons or reloads, not cheap `INX` in isolation.
   aliasing and carry across boundaries. Retain a full-width step at exits
   when required. Reject if the proof or cost model is insufficient.
 
-### Step 3.5 - Build, mirror and run targeted lit tests [ ]
+### Step 3.5 - Build, mirror and run targeted lit tests [P1 complete]
 
 Follow the [build guide](../docs/V6ClangBuildGuide.md) and repository
 [mirror script](../scripts/sync_llvm_mirror.ps1) for each milestone.
@@ -122,7 +123,7 @@ Run the byte-addressing and [page-loop](../tests/lit/CodeGen/V6Clang/page-and-bi
 tests with `-verify-machineinstrs` at both optimization levels. Inspect
 relocations with `llvm-objdump` and compare final instructions, not just IR.
 
-### Step 3.6 - Integration, regression and documentation [ ]
+### Step 3.6 - Integration, regression and documentation [P1 complete]
 
 * Add a focused [feature test](../tests/features/) with typed and independent
   reference accesses in separate translation units. Check all 256 byte
@@ -158,6 +159,28 @@ The controlled run wrote 128 words and read 256 values. All four mixed
 implementations passed; totals were 294,860 clocks for typed operations
 and 273,868 for both narrow operations. Reproduce the deltas with identical
 layout. Treat smaller or faster alternatives as acceptable if verified.
+
+### P1 implementation results
+
+The selector recognizes immediate masks before or after extension, including
+one-bit `SHL16_DAD` of an index masked to at most 127. It keeps smaller
+masks and uses the existing page pseudo. This also benefits stores without
+a store-specific change. General addends and cursor rewrites remain out of
+scope. The isolated word read/store and pointer read reached 9/10/9 bytes.
+
+| New kernel | Before bytes / clocks | P1 bytes / clocks | Clocks saved |
+|---|---:|---:|---:|
+| `k_page_word_lookup` | 100 / 82,108 | 98 / 75,452 | 6,656 |
+| `k_page_word_store` | 102 / 100,920 | 96 / 91,704 | 9,216 |
+| `k_page_records` | 208 / 30,652 | 208 / 30,652 | 0 |
+| `k_page_tiles` | 163 / 1,039,492 | 163 / 1,039,492 | 0 |
+
+The [published matrix](../tests/benchmarks/results.md) now includes these
+four fixed-address kernels. All prior rows were unchanged. The 29-kernel
+matrix passed on V6CLANG and both x80cc levels, including the new checksums.
+All 201 lit tests passed. Instead of a separate feature directory, the
+[emulator suite](../tests/run_emulator_tests.py) checks every byte index
+against a masked read and a full two-page read at five optimization levels.
 
 ### Benchmark assessment
 

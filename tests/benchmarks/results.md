@@ -71,8 +71,12 @@ Subtracted `k_none` image sizes: V6CLANG -O2: 35 B, x80cc -O2: 252 B, x80cc -O3:
 | k_carry_mask | 71 B / 53,324 | 58 B / 61,084 | 58 B / 59,292 | 0.90x | `0x205B` |
 | k_bitreader | 90 B / 67,996 | 90 B / 103,964 | 90 B / 102,172 | 0.67x | `0x159E` |
 | k_state_dispatch | 188 B / 58,648 | 171 B / 69,020 | 171 B / 67,228 | 0.87x | `0x0766` |
+| k_page_word_lookup | 98 B / 75,452 | 106 B / 104,600 | 106 B / 104,600 | 0.72x | `0xFB00` |
+| k_page_word_store | 96 B / 91,704 | 105 B / 137,292 | 105 B / 137,292 | 0.67x | `0xE780` |
+| k_page_records | 208 B / 30,652 | 211 B / 35,720 | 217 B / 36,288 | 0.84x | `0x8EF8` |
+| k_page_tiles | 163 B / 1,039,492 | 165 B / 1,308,328 | 165 B / 1,308,328 | 0.79x | `0x6E00` |
 
-**Geometric mean V6CLANG -O2 / x80cc -O3: 0.828x** across 20 kernels timed on both compilers (excluding compile-time-folded results).
+**Geometric mean V6CLANG -O2 / x80cc -O3: 0.815x** across 24 kernels timed on both compilers (excluding compile-time-folded results).
 
 ## Decompression workloads
 
